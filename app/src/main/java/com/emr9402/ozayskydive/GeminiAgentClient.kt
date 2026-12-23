@@ -11,36 +11,43 @@ import java.net.URL
 
 data class AgentAction(
     val action: String,
-    val x: Int = 500,
-    val y: Int = 500,
+    val x: Int = 540,
+    val y: Int = 960,
     val text: String = "",
-    val direction: String = "down",
+    val app: String = "",
+    val url: String = "",
+    val direction: String = "up",
+    val submit: Boolean = false,
+    val needVision: Boolean = false,
     val speak: String = ""
 )
 
 object GeminiAgentClient {
     private const val PREF = "ozay_skydive_prefs"
     private const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+    private val LEGACY_MODEL_REGEX = Regex("^gemini-(1\\.5|2\\.0|2\\.5)-", RegexOption.IGNORE_CASE)
 
-    private const val SYSTEM_PROMPT = """Sen Özay Skydive Android Ajanısın. Kullanıcının telefon ekranındaki öğeleri (ve varsa ekran görüntüsünü) görerek sesli komutları adım adım uygularsın.
-Koordinatlar piksel cinsindendir; UI listesinde verilen merkez (x,y) değerlerini kullan.
+    private const val SYSTEM_PROMPT =
+        "Sen Özay Skydive v2 Android Ekran Ajanısın. Kullanıcının sesli veya yazılı komutunu en az adımda, en hızlı ve kesin biçimde uygularsın. " +
+        "Sana ekran çözünürlüğü, aktif uygulama paketi, ekrandaki etkileşimli öğelerin [x,y|özellikler] listesi ve gerekirse ekran görüntüsü verilir. " +
+        "SADECE geçerli bir JSON nesnesi döndür. Şema: " +
+        "{\"action\":\"open_app\"|\"open_url\"|\"tap\"|\"tap_and_type\"|\"type\"|\"long_press\"|\"swipe\"|\"press_enter\"|\"back\"|\"home\"|\"recents\"|\"notifications\"|\"wait\"|\"need_vision\"|\"done\"," +
+        "\"x\":540,\"y\":960,\"text\":\"\",\"app\":\"\",\"url\":\"\",\"direction\":\"up\"|\"down\"|\"left\"|\"right\",\"submit\":false,\"speak\":\"Çok kısa Türkçe bilgi\"}. " +
+        "Kritik kurallar: " +
+        "1) Kullanıcı bir uygulama açmak istiyorsa ana ekranda ikon arama; DOĞRUDAN action='open_app' ve app='whatsapp'|'instagram'|'youtube'|'spotify'|'chrome'|'ayarlar'|'haritalar'|'kamera'|'galeri' vb. kullan. " +
+        "2) Arama çubuğuna veya mesaj kutusuna tıklayıp yazacaksan iki adım harcama; TEK adımda action='tap_and_type', x, y, text ve göndermek/aramak gerekiyorsa submit=true kullan. " +
+        "3) Koordinatlar piksel cinsindendir; UI listesindeki tam [x,y] merkezlerini kullan. " +
+        "4) Listede aradığın öğe yoksa aşağı kaydırmak için swipe(direction='up') kullan; ekrandaki öğeler yetersizse veya görsel karar gerekiyorsa action='need_vision' döndür. " +
+        "5) Aynı koordinata üst üste basıp sonuç alamadıysan farklı bir öğe veya yol dene. " +
+        "6) Banka, şifre, ödeme veya kalıcı silme ekranında işlem yapma, action='done' ile kullanıcıya bırak. " +
+        "7) Kullanıcı konuşurken kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim, değil) önceki kısmı yok say ve SADECE son söylediği düzeltilmiş komutu uygula. " +
+        "8) Görev tamamlandığında hemen action='done' döndür ve speak alanına 3-7 kelimelik net Türkçe sonuç yaz."
 
-SADECE geçerli bir JSON döndür:
-{
-  "action": "tap" | "type" | "swipe" | "back" | "home" | "wait" | "done",
-  "x": 540,
-  "y": 900,
-  "text": "yazılacak metin (type için)",
-  "direction": "up" | "down" | "left" | "right",
-  "speak": "Kullanıcıya çok kısa Türkçe bilgi"
-}
-
-Kurallar:
-- Her adımda tek bir kesin eylem yap.
-- Bir metin kutusuna yazmadan önce gerekiyorsa ona tap yap, sonraki adımda type kullan.
-- Banka, şifre, ödeme veya silme ekranında işlem yapma, action="done" ile kullanıcıya bırak.
-- Görev bittiğinde action="done" döndür.
-"""
+    fun sanitizeModel(raw: String?): String {
+        val m = raw?.trim().orEmpty()
+        if (m.isEmpty() || LEGACY_MODEL_REGEX.containsMatchIn(m)) return DEFAULT_MODEL
+        return m
+    }
 
     fun saveKeyOrInvite(ctx: Context, raw: String): Boolean {
         val v = raw.trim()
@@ -54,8 +61,7 @@ Kurallar:
                 val k = obj.optString("k", "").trim()
                 if (k.isNotEmpty()) {
                     key = k
-                    val m = obj.optString("m", "").trim()
-                    if (m.isNotEmpty()) model = m
+                    model = sanitizeModel(obj.optString("m", ""))
                 }
             } catch (_: Exception) {
                 return false
@@ -63,7 +69,7 @@ Kurallar:
         }
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
             .putString("api_key", key)
-            .putString("model", model)
+            .putString("model", sanitizeModel(model))
             .apply()
         return true
     }
@@ -72,24 +78,50 @@ Kurallar:
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("api_key", "") ?: ""
 
     fun getModel(ctx: Context): String =
-        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
+        sanitizeModel(ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("model", DEFAULT_MODEL))
+
+    fun isAlwaysVision(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("always_vision", false)
+
+    fun setAlwaysVision(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putBoolean("always_vision", enabled)
+            .apply()
+    }
+
+    fun isTtsEnabled(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("tts_enabled", true)
+
+    fun setTtsEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putBoolean("tts_enabled", enabled)
+            .apply()
+    }
 
     fun requestNextAction(
         ctx: Context,
         goal: String,
+        screenInfo: String,
         uiSummary: String,
         history: List<String>,
         screenshotBase64: String?
     ): AgentAction {
         val key = getApiKey(ctx)
-        require(key.isNotEmpty()) { "API anahtarı ayarlanmamış." }
+        require(key.isNotEmpty()) { "API anahtarı bulunamadı. Özay hesabına giriş yap." }
         val model = getModel(ctx)
         val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
 
+        val histText = if (history.isEmpty()) "Yok" else history.takeLast(6).joinToString(" -> ")
+        val prompt = buildString {
+            append("Komut: ").append(goal)
+            append(" | Ekran: ").append(screenInfo)
+            append(" | Önceki adımlar: ").append(histText)
+            append(" | Öğeler: ").append(uiSummary)
+            append(" | Bir sonraki adımı JSON olarak ver.")
+        }
+
         val parts = JSONArray().apply {
-val histText = if (history.isEmpty()) "Yok" else history.takeLast(5).joinToString(" | ")
-val prompt = "Kullanıcı komutu: $goal. Önceki adımlar: $histText. Ekrandaki öğeler: $uiSummary. Bir sonraki adımı JSON olarak ver."
-put(JSONObject().put("text", prompt))
+            put(JSONObject().put("text", prompt))
             if (!screenshotBase64.isNullOrEmpty()) {
                 put(
                     JSONObject().put(
@@ -105,44 +137,61 @@ put(JSONObject().put("text", prompt))
         val body = JSONObject()
             .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
-            .put("generationConfig", JSONObject().put("temperature", 0.1).put("responseMimeType", "application/json"))
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", 0.15)
+                    .put("maxOutputTokens", 240)
+                    .put("responseMimeType", "application/json")
+            )
 
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 20000
-            readTimeout = 30000
-            doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Connection", "Keep-Alive")
+            connectTimeout = 8000
+            readTimeout = 20000
+            doOutput = true
         }
         conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
 
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
         val respText = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
-        if (code !in 200..299) {
-            throw RuntimeException("Gemini API hatası ($code): ${respText.take(140)}")
-        }
+        if (code == 429) throw RuntimeException("Kota sınırına ulaşıldı (429).")
+        if (code !in 200..299) throw RuntimeException("API $code: ${respText.take(120)}")
 
-        val root = JSONObject(respText)
-        val text = root.getJSONArray("candidates")
-            .getJSONObject(0)
-            .getJSONObject("content")
-            .getJSONArray("parts")
-            .getJSONObject(0)
-            .getString("text")
+        val respJson = JSONObject(respText)
+        val raw = respJson
+            .optJSONArray("candidates")?.optJSONObject(0)
+            ?.optJSONObject("content")?.optJSONArray("parts")
+            ?.optJSONObject(0)?.optString("text", "").orEmpty()
+
+        val cleaned = raw.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
             .trim()
 
-        val start = text.indexOf('{')
-        val end = text.lastIndexOf('}')
-        val json = JSONObject(if (start >= 0 && end > start) text.substring(start, end + 1) else text)
+        val start = cleaned.indexOf('{')
+        val end = cleaned.lastIndexOf('}')
+        if (start < 0 || end <= start) {
+            return AgentAction(action = "done", speak = cleaned.take(80).ifBlank { "İşlem tamamlandı." })
+        }
 
+        val obj = JSONObject(cleaned.substring(start, end + 1))
+        val actName = obj.optString("action", "done").lowercase().trim()
         return AgentAction(
-            action = json.optString("action", "done").lowercase(),
-            x = json.optInt("x", 500),
-            y = json.optInt("y", 900),
-            text = json.optString("text", ""),
-            direction = json.optString("direction", "down").lowercase(),
-            speak = json.optString("speak", "")
+            action = actName,
+            x = obj.optInt("x", 540),
+            y = obj.optInt("y", 960),
+            text = obj.optString("text", ""),
+            app = obj.optString("app", ""),
+            url = obj.optString("url", ""),
+            direction = obj.optString("direction", "up"),
+            submit = obj.optBoolean("submit", false),
+            needVision = actName == "need_vision" || obj.optBoolean("need_vision", false),
+            speak = obj.optString("speak", "")
         )
     }
 }

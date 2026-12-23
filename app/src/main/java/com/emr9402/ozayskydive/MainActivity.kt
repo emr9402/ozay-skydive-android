@@ -4,10 +4,16 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.TypedValue
 import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -15,9 +21,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
 import android.widget.EditText
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -30,17 +34,77 @@ import org.json.JSONObject
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
-    private lateinit var skydivePanel: ScrollView
-    private lateinit var tvStatus: TextView
+    private lateinit var skydivePanel: View
     private lateinit var etKey: EditText
+    private lateinit var etQuickCmd: EditText
+    private lateinit var btnToggleBubble: TextView
+    private lateinit var chipDot: View
+    private lateinit var badgeKey: TextView
+    private lateinit var badgeMic: TextView
+    private lateinit var badgeOverlay: TextView
+    private lateinit var badgeAcc: TextView
+    private lateinit var badgeVision: TextView
+    private lateinit var badgeTts: TextView
+    private lateinit var tvVisionSub: TextView
+
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
-    private val fileChooserLauncher =
-        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-            val uris = WebChromeClient.FileChooserParams.parseResult(res.resultCode, res.data)
-            fileCallback?.onReceiveValue(uris)
-            fileCallback = null
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        fileCallback?.onReceiveValue(uris)
+        fileCallback = null
+    }
+
+    private fun dp(v: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
+    ).toInt()
+
+    private fun makeBox(fill: String, stroke: String, radiusDp: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(Color.parseColor(fill))
+            cornerRadius = dp(radiusDp).toFloat()
+            setStroke(dp(1), Color.parseColor(stroke))
         }
+
+    private fun makeGradient(start: String, center: String, end: String, radiusDp: Int): GradientDrawable =
+        GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(Color.parseColor(start), Color.parseColor(center), Color.parseColor(end))
+        ).apply {
+            cornerRadius = dp(radiusDp).toFloat()
+        }
+
+    private fun makeGlassChip(): GradientDrawable =
+        GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.parseColor("#DD141B2D"), Color.parseColor("#DD1B1834"))
+        ).apply {
+            cornerRadius = dp(999).toFloat()
+            setStroke(dp(1), Color.parseColor("#668AD8FF"))
+        }
+
+    private fun applyModernTheme() {
+        findViewById<View>(R.id.btnOpenSkydive).background = makeGlassChip()
+        findViewById<View>(R.id.btnCloseSkydive).background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor("#FF1A2234"))
+            setStroke(dp(1), Color.parseColor("#338AD8FF"))
+        }
+        btnToggleBubble.background = makeGradient("#FF38BDF8", "#FF4F7DF3", "#FF8B5CF6", 16)
+        findViewById<View>(R.id.btnRunQuickCmd).background = makeGradient("#FF38BDF8", "#FF4F7DF3", "#FF8B5CF6", 14)
+
+        listOf(R.id.cardQuick, R.id.cardPerms, R.id.cardPerf, R.id.cardKey).forEach { id ->
+            findViewById<View>(id).background = makeBox("#FF121724", "#268AD8FF", 20)
+        }
+        listOf(R.id.etQuickCmd, R.id.etKey).forEach { id ->
+            findViewById<View>(id).background = makeBox("#FF0B0F19", "#338AD8FF", 14)
+        }
+        listOf(R.id.btnPermMic, R.id.btnPermOverlay, R.id.btnPermAcc, R.id.btnSaveKey).forEach { id ->
+            findViewById<View>(id).background = makeBox("#FF1A2234", "#3394A3B8", 14)
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -49,10 +113,19 @@ class MainActivity : AppCompatActivity() {
 
         webView = findViewById(R.id.webView)
         skydivePanel = findViewById(R.id.skydivePanel)
-        tvStatus = findViewById(R.id.tvStatus)
         etKey = findViewById(R.id.etKey)
+        etQuickCmd = findViewById(R.id.etQuickCmd)
+        btnToggleBubble = findViewById(R.id.btnToggleBubble)
+        chipDot = findViewById(R.id.chipDot)
+        badgeKey = findViewById(R.id.badgeKey)
+        badgeMic = findViewById(R.id.badgeMic)
+        badgeOverlay = findViewById(R.id.badgeOverlay)
+        badgeAcc = findViewById(R.id.badgeAcc)
+        badgeVision = findViewById(R.id.badgeVision)
+        badgeTts = findViewById(R.id.badgeTts)
+        tvVisionSub = findViewById(R.id.tvVisionSub)
 
-        requestCorePermissionsIfNeeded()
+        applyModernTheme()
         setupWebView()
         setupSkydivePanel()
 
@@ -69,70 +142,61 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun requestCorePermissionsIfNeeded() {
-        val needed = mutableListOf<String>()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            needed.add(Manifest.permission.RECORD_AUDIO)
-        }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            needed.add(Manifest.permission.CAMERA)
-        }
-        if (needed.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, needed.toTypedArray(), 101)
-        }
-    }
-
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
+        webView.setBackgroundColor(Color.parseColor("#080B12"))
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            mediaPlaybackRequiresUserGesture = false
+            databaseEnabled = true
             allowFileAccess = true
             allowContentAccess = true
+            mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             cacheMode = WebSettings.LOAD_DEFAULT
         }
 
         webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val url = request?.url?.toString() ?: return false
-                if (url.startsWith("https://emr9402.github.io/")) return false
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val url = request.url.toString()
+                if (url.startsWith("https://emr9402.github.io/ozay-asistan")) {
+                    return false
+                }
                 return try {
-                    val intent = if (url.startsWith("intent://")) {
-                        Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
-                    } else {
-                        Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                    }
-                    startActivity(intent)
+                    startActivity(Intent(Intent.ACTION_VIEW, request.url))
                     true
                 } catch (_: Exception) {
                     false
                 }
             }
 
-            override fun onPageFinished(view: WebView?, url: String?) {
+            override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
                 syncKeyFromWebView()
             }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
-            override fun onPermissionRequest(request: PermissionRequest?) {
-                runOnUiThread {
-                    request?.grant(request.resources)
-                }
+            override fun onPermissionRequest(request: PermissionRequest) {
+                runOnUiThread { request.grant(request.resources) }
+            }
+
+            override fun onGeolocationPermissionsShowPrompt(
+                origin: String,
+                callback: GeolocationPermissions.Callback
+            ) {
+                callback.invoke(origin, true, false)
             }
 
             override fun onShowFileChooser(
-                webView: WebView?,
-                filePathCallback: ValueCallback<Array<Uri>>?,
-                fileChooserParams: FileChooserParams?
+                webView: WebView,
+                filePathCallback: ValueCallback<Array<Uri>>,
+                fileChooserParams: FileChooserParams
             ): Boolean {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = filePathCallback
                 return try {
-                    val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                    val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         type = "*/*"
                     }
@@ -166,17 +230,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupSkydivePanel() {
-        findViewById<Button>(R.id.btnOpenSkydive).setOnClickListener {
+        findViewById<View>(R.id.btnOpenSkydive).setOnClickListener {
             syncKeyFromWebView()
             refreshStatus()
             skydivePanel.visibility = View.VISIBLE
         }
 
-        findViewById<Button>(R.id.btnCloseSkydive).setOnClickListener {
+        findViewById<View>(R.id.btnCloseSkydive).setOnClickListener {
             skydivePanel.visibility = View.GONE
         }
 
-        findViewById<Button>(R.id.btnSaveKey).setOnClickListener {
+        findViewById<View>(R.id.btnSaveKey).setOnClickListener {
             val ok = GeminiAgentClient.saveKeyOrInvite(this, etKey.text.toString())
             Toast.makeText(
                 this,
@@ -187,29 +251,61 @@ class MainActivity : AppCompatActivity() {
             refreshStatus()
         }
 
-        findViewById<Button>(R.id.btnPermMic).setOnClickListener {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA),
-                101
-            )
+        val runQuick = {
+            val cmd = etQuickCmd.text.toString().trim()
+            val svc = OzayAccessibilityService.instance
+            when {
+                cmd.isEmpty() -> Toast.makeText(this, "Önce bir komut yaz.", Toast.LENGTH_SHORT).show()
+                svc == null -> Toast.makeText(this, "Önce 3. adımdan Erişilebilirlik iznini aç.", Toast.LENGTH_LONG).show()
+                else -> {
+                    etQuickCmd.text.clear()
+                    skydivePanel.visibility = View.GONE
+                    svc.runExternalGoal(cmd)
+                }
+            }
         }
 
-        findViewById<Button>(R.id.btnPermOverlay).setOnClickListener {
+        findViewById<View>(R.id.btnRunQuickCmd).setOnClickListener { runQuick() }
+        etQuickCmd.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
+                runQuick()
+                true
+            } else false
+        }
+
+        findViewById<View>(R.id.btnPermMic).setOnClickListener {
+            val perms = mutableListOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+            if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
+            ActivityCompat.requestPermissions(this, perms.toTypedArray(), 101)
+        }
+
+        findViewById<View>(R.id.btnPermOverlay).setOnClickListener {
             val i = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
             startActivity(i)
         }
 
-        findViewById<Button>(R.id.btnPermAcc).setOnClickListener {
+        findViewById<View>(R.id.btnPermAcc).setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
-        findViewById<Button>(R.id.btnToggleBubble).setOnClickListener {
+        findViewById<View>(R.id.rowVisionMode).setOnClickListener {
+            val next = !GeminiAgentClient.isAlwaysVision(this)
+            GeminiAgentClient.setAlwaysVision(this, next)
+            refreshStatus()
+        }
+
+        findViewById<View>(R.id.rowTtsMode).setOnClickListener {
+            val next = !GeminiAgentClient.isTtsEnabled(this)
+            GeminiAgentClient.setTtsEnabled(this, next)
+            refreshStatus()
+        }
+
+        btnToggleBubble.setOnClickListener {
             val svc = OzayAccessibilityService.instance
             if (svc == null) {
                 Toast.makeText(this, "Önce 3. adımdan Erişilebilirlik iznini aç.", Toast.LENGTH_LONG).show()
             } else if (!Settings.canDrawOverlays(this)) {
-                Toast.makeText(this, "Önce 2. adımdan Üstte Göster iznini aç.", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Önce 2. adımdan Üstte Gösterme iznini aç.", Toast.LENGTH_LONG).show()
             } else {
                 svc.toggleOverlay()
                 skydivePanel.visibility = View.GONE
@@ -223,20 +319,45 @@ class MainActivity : AppCompatActivity() {
         refreshStatus()
     }
 
+    private fun setBadge(view: TextView, ok: Boolean, okText: String, warnText: String) {
+        view.text = if (ok) okText else warnText
+        view.background = if (ok) makeBox("#2610B981", "#6610B981", 999) else makeBox("#26F59E0B", "#66F59E0B", 999)
+        view.setTextColor(Color.parseColor(if (ok) "#34D399" else "#FBBF24"))
+    }
+
     private fun refreshStatus() {
         val hasKey = GeminiAgentClient.getApiKey(this).isNotEmpty()
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val hasOverlay = Settings.canDrawOverlays(this)
         val hasAcc = OzayAccessibilityService.instance != null
-        tvStatus.text = buildString {
-            appendLine("• Anahtar: " + if (hasKey) "Kayıtlı ✓" else "Özay'a giriş yapınca otomatik alınır")
+        val ready = hasKey && hasMic && hasOverlay && hasAcc
 
-            appendLine("• Mikrofon: " + if (hasMic) "Açık ✓" else "Kapalı ✗")
-
-            appendLine("• Üstte Göster: " + if (hasOverlay) "Açık ✓" else "Kapalı ✗")
-
-            append("• Ekran Kontrolü (Erişilebilirlik): " + if (hasAcc) "Aktif ✓" else "Kapalı ✗")
-
+        chipDot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor(if (ready) "#34D399" else "#FBBF24"))
         }
+        setBadge(badgeKey, hasKey, "Hazır ✓", "Giriş Yap")
+        setBadge(badgeMic, hasMic, "Açık ✓", "İzin Ver")
+        setBadge(badgeOverlay, hasOverlay, "Açık ✓", "Aç")
+        setBadge(badgeAcc, hasAcc, "Aktif ✓", "Aç")
+
+        val bubbleOn = OzayAccessibilityService.instance?.isOverlayVisible() == true
+        btnToggleBubble.text = if (bubbleOn) "✦ Yüzen Skydive Balonunu Gizle" else "✦ Yüzen Skydive Balonunu Başlat"
+
+        val alwaysVision = GeminiAgentClient.isAlwaysVision(this)
+        if (alwaysVision) {
+            badgeVision.text = "👁 Tam Görsel"
+            badgeVision.background = makeBox("#2638BDF8", "#6638BDF8", 999)
+            badgeVision.setTextColor(Color.parseColor("#8AD8FF"))
+            tvVisionSub.text = "Açık = Her adımda ekran görüntüsü gönderir (daha yavaş)"
+        } else {
+            badgeVision.text = "⚡ Turbo"
+            badgeVision.background = makeBox("#2610B981", "#6610B981", 999)
+            badgeVision.setTextColor(Color.parseColor("#34D399"))
+            tvVisionSub.text = "Kapalı = ⚡ Turbo Hibrit (3x hızlı, gerekince görsel alır)"
+        }
+
+        val ttsOn = GeminiAgentClient.isTtsEnabled(this)
+        setBadge(badgeTts, ttsOn, "Açık", "Sessiz")
     }
 }
