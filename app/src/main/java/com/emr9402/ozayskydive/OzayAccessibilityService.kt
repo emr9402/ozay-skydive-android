@@ -61,6 +61,7 @@ class OzayAccessibilityService : AccessibilityService() {
         var instance: OzayAccessibilityService? = null
 
         private const val CONFIRM_TIMEOUT_SECONDS = 45L
+        private const val CONFIRM_VOICE_TIMEOUT_MS = 7000L
         private const val VOICE_SILENCE_COMMIT_MS = 2400L
 
         private val APP_ALIASES: Map<String, List<String>> = mapOf(
@@ -161,6 +162,12 @@ class OzayAccessibilityService : AccessibilityService() {
     private var commitRunnable: Runnable? = null
     @Volatile
     private var lastSpeechActivityAtMs = 0L
+
+    private val confirmVoiceActive = AtomicBoolean(false)
+    private var confirmVoiceStartRunnable: Runnable? = null
+    private var confirmVoiceTimeoutRunnable: Runnable? = null
+    @Volatile
+    private var confirmVoiceDeadlineMs = 0L
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
@@ -626,7 +633,145 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun canStartHandsFreeVoice(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+            SpeechRecognizer.isRecognitionAvailable(this)
+
+    private fun stopConfirmVoiceListening() {
+        confirmVoiceActive.set(false)
+        val cleanup = {
+            confirmVoiceStartRunnable?.let { mainHandler.removeCallbacks(it) }
+            confirmVoiceStartRunnable = null
+            confirmVoiceTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            confirmVoiceTimeoutRunnable = null
+            try { speechRecognizer?.cancel() } catch (_: Exception) {}
+            try { speechRecognizer?.destroy() } catch (_: Exception) {}
+            speechRecognizer = null
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cleanup()
+        } else {
+            mainHandler.post(cleanup)
+        }
+    }
+
+    private fun startConfirmVoiceListening(
+        fallbackStatusText: String,
+        onSpeechText: (String) -> Boolean
+    ) {
+        val launch: () -> Unit = {
+            if (!canStartHandsFreeVoice() || stopFlag.get()) {
+                setStatus(fallbackStatusText, "#FBBF24")
+            } else {
+                stopConfirmVoiceListening()
+                confirmVoiceActive.set(true)
+                confirmVoiceDeadlineMs = SystemClock.elapsedRealtime() + CONFIRM_VOICE_TIMEOUT_MS
+
+                val timeoutTask = Runnable {
+                    if (confirmVoiceActive.get()) {
+                        stopConfirmVoiceListening()
+                        setStatus(fallbackStatusText, "#FBBF24")
+                    }
+                }
+                confirmVoiceTimeoutRunnable = timeoutTask
+                mainHandler.postDelayed(timeoutTask, CONFIRM_VOICE_TIMEOUT_MS)
+
+                lateinit var launchRecognizer: () -> Unit
+
+                fun scheduleRestart(delayMs: Long) {
+                    if (!confirmVoiceActive.get() || stopFlag.get()) return
+                    if (SystemClock.elapsedRealtime() >= confirmVoiceDeadlineMs - 700L) {
+                        stopConfirmVoiceListening()
+                        setStatus(fallbackStatusText, "#FBBF24")
+                        return
+                    }
+                    confirmVoiceStartRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val r = Runnable { launchRecognizer() }
+                    confirmVoiceStartRunnable = r
+                    mainHandler.postDelayed(r, delayMs)
+                }
+
+                fun handleResultsBundle(bundle: Bundle?, isFinal: Boolean) {
+                    if (!confirmVoiceActive.get() || stopFlag.get()) return
+                    val texts = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    for (raw in texts.take(3)) {
+                        val t = raw.trim()
+                        if (t.isNotEmpty() && onSpeechText(t)) {
+                            stopConfirmVoiceListening()
+                            return
+                        }
+                    }
+                    if (isFinal) {
+                        scheduleRestart(180L)
+                    }
+                }
+
+                launchRecognizer = {
+                    if (!confirmVoiceActive.get() || stopFlag.get()) {
+                        // Cancelled or timed out before recognizer started
+                    } else {
+                        try { speechRecognizer?.cancel() } catch (_: Exception) {}
+                        try { speechRecognizer?.destroy() } catch (_: Exception) {}
+                        speechRecognizer = null
+                        try {
+                            val sr = SpeechRecognizer.createSpeechRecognizer(this)
+                            sr.setRecognitionListener(object : RecognitionListener {
+                                override fun onReadyForSpeech(params: Bundle?) {}
+                                override fun onBeginningOfSpeech() {}
+                                override fun onRmsChanged(rmsdB: Float) {}
+                                override fun onBufferReceived(buffer: ByteArray?) {}
+                                override fun onEndOfSpeech() {}
+                                override fun onEvent(eventType: Int, params: Bundle?) {}
+                                override fun onPartialResults(partialResults: Bundle?) {
+                                    handleResultsBundle(partialResults, isFinal = false)
+                                }
+                                override fun onResults(results: Bundle?) {
+                                    handleResultsBundle(results, isFinal = true)
+                                }
+                                override fun onError(error: Int) {
+                                    if (!confirmVoiceActive.get() || stopFlag.get()) return
+                                    when (error) {
+                                        SpeechRecognizer.ERROR_NO_MATCH,
+                                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+                                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> scheduleRestart(220L)
+                                        else -> {
+                                            stopConfirmVoiceListening()
+                                            setStatus(fallbackStatusText, "#FBBF24")
+                                        }
+                                    }
+                                }
+                            })
+                            speechRecognizer = sr
+                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR")
+                                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+                            }
+                            sr.startListening(intent)
+                        } catch (_: Exception) {
+                            stopConfirmVoiceListening()
+                            setStatus(fallbackStatusText, "#FBBF24")
+                        }
+                    }
+                }
+
+                val startTask = Runnable { launchRecognizer() }
+                confirmVoiceStartRunnable = startTask
+                mainHandler.postDelayed(startTask, 200L)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            launch()
+        } else {
+            mainHandler.post(launch)
+        }
+    }
+
     private fun cancelPendingConfirm() {
+        stopConfirmVoiceListening()
         activeConfirmCancel?.invoke()
         activeConfirmLatch?.countDown()
         activeConfirmCancel = null
@@ -636,13 +781,21 @@ class OzayAccessibilityService : AccessibilityService() {
 
     private fun requestUserConfirmation(
         promptText: String,
-        confirmLabel: String,
-        ttsPrompt: String? = null
+        confirmLabel: String
     ): Boolean {
         if (stopFlag.get() || !Settings.canDrawOverlays(this)) return false
         val confirmed = AtomicBoolean(false)
+        val decided = AtomicBoolean(false)
         val latch = CountDownLatch(1)
-        activeConfirmCancel = { confirmed.set(false) }
+
+        fun finishDecision(approve: Boolean) {
+            if (!decided.compareAndSet(false, true)) return
+            confirmed.set(approve)
+            stopConfirmVoiceListening()
+            latch.countDown()
+        }
+
+        activeConfirmCancel = { finishDecision(false) }
         activeConfirmLatch = latch
 
         mainHandler.post {
@@ -651,9 +804,8 @@ class OzayAccessibilityService : AccessibilityService() {
             }
             closeInputMode()
             expandPill(true)
-            setStatus("Onay bekleniyor...", "#FBBF24")
             val container = confirmContainer ?: run {
-                latch.countDown()
+                finishDecision(false)
                 return@post
             }
             container.removeAllViews()
@@ -676,8 +828,7 @@ class OzayAccessibilityService : AccessibilityService() {
             }
 
             val btnConfirm = makeStyledActionChip("✓ $confirmLabel", "#2610B981", "#8810B981", "#34D399") {
-                confirmed.set(true)
-                latch.countDown()
+                finishDecision(true)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     0,
@@ -687,8 +838,7 @@ class OzayAccessibilityService : AccessibilityService() {
             }
 
             val btnCancel = makeStyledActionChip("✕ İptal", "#3A1720", "#88EF4444", "#FCA5A5") {
-                confirmed.set(false)
-                latch.countDown()
+                finishDecision(false)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     0,
@@ -703,7 +853,25 @@ class OzayAccessibilityService : AccessibilityService() {
             container.addView(actionsRow)
             container.visibility = View.VISIBLE
             clampOverlayPosition(true)
-            if (!ttsPrompt.isNullOrBlank()) speak(ttsPrompt)
+
+            if (canStartHandsFreeVoice()) {
+                setStatus("🎤 '$confirmLabel' veya 'İptal' de...", "#34D399")
+                startConfirmVoiceListening("Onay bekleniyor...") { spoken ->
+                    when (VoiceConfirmParser.parseConfirmDecision(spoken)) {
+                        VoiceConfirmDecision.CONFIRM -> {
+                            finishDecision(true)
+                            true
+                        }
+                        VoiceConfirmDecision.CANCEL -> {
+                            finishDecision(false)
+                            true
+                        }
+                        VoiceConfirmDecision.NONE -> false
+                    }
+                }
+            } else {
+                setStatus("Onay bekleniyor...", "#FBBF24")
+            }
         }
 
         return try {
@@ -712,6 +880,7 @@ class OzayAccessibilityService : AccessibilityService() {
         } catch (_: InterruptedException) {
             false
         } finally {
+            stopConfirmVoiceListening()
             activeConfirmCancel = null
             activeConfirmLatch = null
             clearConfirmationCard()
@@ -723,9 +892,19 @@ class OzayAccessibilityService : AccessibilityService() {
         candidates: List<ContactMatcher.ContactCandidate>
     ): ContactMatcher.ContactCandidate? {
         if (stopFlag.get() || candidates.isEmpty() || !Settings.canDrawOverlays(this)) return null
+        val visibleCandidates = candidates.take(5)
         val selected = AtomicReference<ContactMatcher.ContactCandidate?>(null)
+        val decided = AtomicBoolean(false)
         val latch = CountDownLatch(1)
-        activeConfirmCancel = { selected.set(null) }
+
+        fun finishSelection(cand: ContactMatcher.ContactCandidate?) {
+            if (!decided.compareAndSet(false, true)) return
+            selected.set(cand)
+            stopConfirmVoiceListening()
+            latch.countDown()
+        }
+
+        activeConfirmCancel = { finishSelection(null) }
         activeConfirmLatch = latch
 
         mainHandler.post {
@@ -734,9 +913,8 @@ class OzayAccessibilityService : AccessibilityService() {
             }
             closeInputMode()
             expandPill(true)
-            setStatus("Birden fazla eşleşme bulundu", "#FBBF24")
             val container = confirmContainer ?: run {
-                latch.countDown()
+                finishSelection(null)
                 return@post
             }
             container.removeAllViews()
@@ -750,11 +928,10 @@ class OzayAccessibilityService : AccessibilityService() {
             }
             container.addView(titleTv)
 
-            candidates.take(5).forEach { cand ->
-                val label = "${cand.displayName} (${ContactMatcher.formatLast4(cand.rawPhone)})"
+            visibleCandidates.forEachIndexed { idx, cand ->
+                val label = "${idx + 1}. ${cand.displayName} (${ContactMatcher.formatLast4(cand.rawPhone)})"
                 val btn = makeStyledActionChip(label, "#FF17223B", "#558AD8FF", "#E8F6FF") {
-                    selected.set(cand)
-                    latch.countDown()
+                    finishSelection(cand)
                 }.apply {
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
                     maxLines = 1
@@ -767,8 +944,7 @@ class OzayAccessibilityService : AccessibilityService() {
             }
 
             val btnCancel = makeStyledActionChip("✕ İptal", "#3A1720", "#88EF4444", "#FCA5A5") {
-                selected.set(null)
-                latch.countDown()
+                finishSelection(null)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -778,7 +954,25 @@ class OzayAccessibilityService : AccessibilityService() {
             container.addView(btnCancel)
             container.visibility = View.VISIBLE
             clampOverlayPosition(true)
-            speak("Birden fazla kişi bulundu, ekrandan seçebilirsin.")
+
+            if (canStartHandsFreeVoice()) {
+                setStatus("🎤 'Birinci', isim veya 'İptal' de...", "#34D399")
+                startConfirmVoiceListening("Kişi seçin...") { spoken ->
+                    when (val res = VoiceConfirmParser.parseCandidateChoice(spoken, visibleCandidates)) {
+                        is CandidateVoiceResult.Selected -> {
+                            finishSelection(res.candidate)
+                            true
+                        }
+                        CandidateVoiceResult.Cancel -> {
+                            finishSelection(null)
+                            true
+                        }
+                        CandidateVoiceResult.None -> false
+                    }
+                }
+            } else {
+                setStatus("Birden fazla eşleşme bulundu", "#FBBF24")
+            }
         }
 
         return try {
@@ -787,6 +981,7 @@ class OzayAccessibilityService : AccessibilityService() {
         } catch (_: InterruptedException) {
             null
         } finally {
+            stopConfirmVoiceListening()
             activeConfirmCancel = null
             activeConfirmLatch = null
             clearConfirmationCard()
@@ -1115,12 +1310,7 @@ class OzayAccessibilityService : AccessibilityService() {
                 "${candidate.displayName} ($last4) WhatsApp sohbeti açılsın mı?"
             }
             val confirmLabel = if (message.isNotBlank()) "Gönder" else "Aç"
-            val ttsPrompt = if (message.isNotBlank()) {
-                "${candidate.displayName} kişisine mesaj gönderilsin mi?"
-            } else {
-                "${candidate.displayName} sohbeti açılsın mı?"
-            }
-            if (!requestUserConfirmation(prompt, confirmLabel, ttsPrompt)) {
+            if (!requestUserConfirmation(prompt, confirmLabel)) {
                 return "CANCELLED"
             }
 
@@ -1173,7 +1363,7 @@ class OzayAccessibilityService : AccessibilityService() {
         val headerName = readWhatsAppHeaderName()?.takeIf { it.isNotBlank() } ?: matchedChatTitle
         if (message.isNotBlank()) {
             val prompt = "WhatsApp: $headerName → '$message' gönderilsin mi?"
-            if (!requestUserConfirmation(prompt, "Gönder", "$headerName sohbetine mesaj gönderilsin mi?")) {
+            if (!requestUserConfirmation(prompt, "Gönder")) {
                 return "CANCELLED"
             }
             if (focusWhatsAppEntryAndType(message)) {
@@ -1327,7 +1517,7 @@ class OzayAccessibilityService : AccessibilityService() {
 
         val last4 = ContactMatcher.formatLast4(candidate.rawPhone)
         val prompt = "${candidate.displayName} ($last4) aransın mı?"
-        if (!requestUserConfirmation(prompt, "Ara", "${candidate.displayName} aransın mı?")) {
+        if (!requestUserConfirmation(prompt, "Ara")) {
             return "CANCELLED"
         }
 

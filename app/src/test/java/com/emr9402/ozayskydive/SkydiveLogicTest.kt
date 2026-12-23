@@ -167,4 +167,76 @@ class SkydiveLogicTest {
         assertEquals("gemini-3.5-flash-lite", GeminiAgentClient.sanitizeModel("models/gemini-3.5-flash-lite"))
         assertEquals("gemini-3.5-pro", GeminiAgentClient.sanitizeModel("gemini-3.5-pro"))
     }
+
+    @Test
+    fun voiceConfirmKeywordsAndCancelSafety() {
+        val confirmWords = listOf("gönder", "yolla", "evet", "tamam", "onayla", "olur", "ara", "at")
+        for (w in confirmWords) {
+            assertEquals("Expected CONFIRM for '$w'", VoiceConfirmDecision.CONFIRM, VoiceConfirmParser.parseConfirmDecision(w))
+        }
+
+        val cancelWords = listOf("iptal", "hayır", "yok", "vazgeç", "dur", "gönderme", "arama")
+        for (w in cancelWords) {
+            assertEquals("Expected CANCEL for '$w'", VoiceConfirmDecision.CANCEL, VoiceConfirmParser.parseConfirmDecision(w))
+        }
+
+        assertEquals(VoiceConfirmDecision.CANCEL, VoiceConfirmParser.parseConfirmDecision("evet iptal"))
+        assertEquals(VoiceConfirmDecision.CANCEL, VoiceConfirmParser.parseConfirmDecision("tamam gönderme"))
+        assertEquals(VoiceConfirmDecision.CANCEL, VoiceConfirmParser.parseConfirmDecision("hayır arama"))
+        assertEquals(VoiceConfirmDecision.NONE, VoiceConfirmParser.parseConfirmDecision("bugün hava nasıl"))
+        assertEquals(VoiceConfirmDecision.NONE, VoiceConfirmParser.parseConfirmDecision(""))
+    }
+
+    @Test
+    fun candidateVoiceSelectionTests() {
+        val candidates = listOf(
+            ContactMatcher.ContactCandidate("Ornek BirinciSoyad", "0532 111 1001", "905321111001", 1, 0.96),
+            ContactMatcher.ContactCandidate("Ornek IkinciSoyad", "0532 222 2002", "905322222002", 1, 0.96),
+            ContactMatcher.ContactCandidate("Ornek UcuncuSoyad", "0532 333 3003", "905323333003", 1, 0.96)
+        )
+
+        // Ordinals
+        assertEquals(
+            CandidateVoiceResult.Selected(candidates[0]),
+            VoiceConfirmParser.parseCandidateChoice("birinci", candidates)
+        )
+        assertEquals(
+            CandidateVoiceResult.Selected(candidates[1]),
+            VoiceConfirmParser.parseCandidateChoice("ikinci", candidates)
+        )
+        assertEquals(
+            CandidateVoiceResult.Selected(candidates[2]),
+            VoiceConfirmParser.parseCandidateChoice("üçüncü", candidates)
+        )
+        assertEquals(
+            CandidateVoiceResult.Selected(candidates[1]),
+            VoiceConfirmParser.parseCandidateChoice("iki numara", candidates)
+        )
+        // Out-of-range ordinal
+        assertEquals(
+            CandidateVoiceResult.None,
+            VoiceConfirmParser.parseCandidateChoice("dördüncü", candidates)
+        )
+        // Distinctive surname/token match
+        assertEquals(
+            CandidateVoiceResult.Selected(candidates[1]),
+            VoiceConfirmParser.parseCandidateChoice("IkinciSoyad", candidates)
+        )
+        // Ambiguous shared first name must NOT pick randomly
+        assertEquals(
+            CandidateVoiceResult.None,
+            VoiceConfirmParser.parseCandidateChoice("Ornek", candidates)
+        )
+        // Last 4 digits match
+        assertEquals(
+            CandidateVoiceResult.Selected(candidates[2]),
+            VoiceConfirmParser.parseCandidateChoice("3003", candidates)
+        )
+        // Cancel word cancels candidate selection
+        assertEquals(
+            CandidateVoiceResult.Cancel,
+            VoiceConfirmParser.parseCandidateChoice("iptal", candidates)
+        )
+    }
 }
+

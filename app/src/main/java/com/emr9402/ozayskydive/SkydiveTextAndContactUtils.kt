@@ -311,3 +311,163 @@ object ContactMatcher {
         return false
     }
 }
+
+enum class VoiceConfirmDecision { CONFIRM, CANCEL, NONE }
+
+sealed class CandidateVoiceResult {
+    data class Selected(val candidate: ContactMatcher.ContactCandidate) : CandidateVoiceResult()
+    data object Cancel : CandidateVoiceResult()
+    data object None : CandidateVoiceResult()
+}
+
+object VoiceConfirmParser {
+
+    private val CANCEL_TOKENS = setOf(
+        "iptal", "hayir", "yok", "vazgec", "vazgectim", "dur",
+        "gonderme", "arama", "yollama", "atma", "onaylama",
+        "olmaz", "degil", "kapat"
+    )
+
+    private val CANCEL_PREFIXES = listOf(
+        "iptal", "vazgec", "gonderme", "yollama", "onaylama"
+    )
+
+    private val CONFIRM_TOKENS = setOf(
+        "gonder", "gondersin", "yolla", "evet", "tamam",
+        "onayla", "onayliyorum", "olur", "ara", "arasin", "at", "ac"
+    )
+
+    private val ORDINAL_TOKEN_MAP = mapOf(
+        "birinci" to 0, "birincisi" to 0, "ilk" to 0, "ilki" to 0, "1" to 0,
+        "ikinci" to 1, "ikincisi" to 1, "2" to 1,
+        "ucuncu" to 2, "ucuncusu" to 2, "3" to 2,
+        "dorduncu" to 3, "dorduncusu" to 3, "4" to 3,
+        "besinci" to 4, "besincisi" to 4, "5" to 4
+    )
+
+    private val NUMARA_PHRASES = listOf(
+        "bir numara" to 0,
+        "iki numara" to 1,
+        "uc numara" to 2,
+        "dort numara" to 3,
+        "bes numara" to 4
+    )
+
+    private val BARE_CARDINALS = mapOf(
+        "bir" to 0,
+        "iki" to 1,
+        "uc" to 2,
+        "dort" to 3,
+        "bes" to 4
+    )
+
+    fun parseConfirmDecision(spoken: String): VoiceConfirmDecision {
+        val words = TurkishText.foldTrWords(spoken)
+        if (words.isEmpty()) return VoiceConfirmDecision.NONE
+        val tokens = words.split(" ").filter { it.isNotEmpty() }
+
+        // Check CANCEL strictly before CONFIRM so negated or mixed phrases never trigger send/call.
+        if (tokens.any { tok -> tok in CANCEL_TOKENS || CANCEL_PREFIXES.any { pref -> tok.startsWith(pref) } }) {
+            return VoiceConfirmDecision.CANCEL
+        }
+
+        if (tokens.any { it in CONFIRM_TOKENS }) {
+            return VoiceConfirmDecision.CONFIRM
+        }
+
+        return VoiceConfirmDecision.NONE
+    }
+
+    fun parseCandidateChoice(
+        spoken: String,
+        candidates: List<ContactMatcher.ContactCandidate>
+    ): CandidateVoiceResult {
+        if (candidates.isEmpty()) return CandidateVoiceResult.None
+        if (parseConfirmDecision(spoken) == VoiceConfirmDecision.CANCEL) {
+            return CandidateVoiceResult.Cancel
+        }
+
+        val words = TurkishText.foldTrWords(spoken)
+        if (words.isEmpty()) return CandidateVoiceResult.None
+        val spokenCompact = TurkishText.foldTrCompact(spoken)
+        val tokens = words.split(" ").filter { it.isNotEmpty() }
+        val spokenDigits = spoken.replace(Regex("[^0-9]"), "")
+
+        // Explicit ordinal or "<n> numara" phrases first
+        for (tok in tokens) {
+            val idx = ORDINAL_TOKEN_MAP[tok]
+            if (idx != null) {
+                return if (idx < candidates.size) {
+                    CandidateVoiceResult.Selected(candidates[idx])
+                } else {
+                    CandidateVoiceResult.None
+                }
+            }
+        }
+        val paddedWords = " $words "
+        for ((phrase, idx) in NUMARA_PHRASES) {
+            if (paddedWords.contains(" $phrase ")) {
+                return if (idx < candidates.size) {
+                    CandidateVoiceResult.Selected(candidates[idx])
+                } else {
+                    CandidateVoiceResult.None
+                }
+            }
+        }
+
+        // Name / surname / last-4-digit scoring; require a strictly unique winner
+        var bestIdx = -1
+        var bestScore = 0.0
+        var secondScore = 0.0
+
+        for (i in candidates.indices) {
+            val cand = candidates[i]
+            val candWords = TurkishText.foldTrWords(cand.displayName)
+            val candCompact = TurkishText.foldTrCompact(cand.displayName)
+            val candTokens = candWords.split(" ").filter { it.isNotEmpty() }
+            val candDigits = cand.rawPhone.replace(Regex("[^0-9]"), "")
+
+            var score = 0.0
+            if (candWords == words || (spokenCompact.isNotEmpty() && candCompact == spokenCompact)) {
+                score = 100.0
+            } else if (spokenDigits.length >= 4 && candDigits.length >= 4 && spokenDigits.endsWith(candDigits.takeLast(4))) {
+                score = 95.0
+            } else {
+                for (ct in candTokens) {
+                    var bestTokenMatch = 0.0
+                    for (st in tokens) {
+                        val tokScore = when {
+                            st.length >= 2 && ct == st -> 20.0
+                            st.length >= 3 && ct.startsWith(st) -> 12.0
+                            st.length >= 4 && ct.length >= 4 && TurkishText.similarity(st, ct) >= 0.80 -> 10.0
+                            else -> 0.0
+                        }
+                        if (tokScore > bestTokenMatch) bestTokenMatch = tokScore
+                    }
+                    score += bestTokenMatch
+                }
+            }
+
+            if (score > bestScore) {
+                secondScore = bestScore
+                bestScore = score
+                bestIdx = i
+            } else if (score > secondScore) {
+                secondScore = score
+            }
+        }
+
+        if (bestIdx >= 0 && bestScore > 0.0 && bestScore > secondScore) {
+            return CandidateVoiceResult.Selected(candidates[bestIdx])
+        }
+
+        // Fallback bare cardinal only when it is the entire spoken utterance
+        val bareIdx = BARE_CARDINALS[words]
+        if (bareIdx != null && bareIdx < candidates.size) {
+            return CandidateVoiceResult.Selected(candidates[bareIdx])
+        }
+
+        return CandidateVoiceResult.None
+    }
+}
+
