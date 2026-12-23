@@ -20,7 +20,7 @@ data class AgentAction(
 
 object GeminiAgentClient {
     private const val PREF = "ozay_skydive_prefs"
-    private const val DEFAULT_MODEL = "gemini-2.5-flash"
+    private const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
     private const val SYSTEM_PROMPT = """Sen Özay Skydive Android Ajanısın. Kullanıcının telefon ekranındaki öğeleri (ve varsa ekran görüntüsünü) görerek sesli komutları adım adım uygularsın.
 Koordinatlar piksel cinsindendir; UI listesinde verilen merkez (x,y) değerlerini kullan.
@@ -87,23 +87,9 @@ Kurallar:
         val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
 
         val parts = JSONArray().apply {
-            put(
-                JSONObject().put(
-                    "text",
-                    "Kullanıcı komutu: $goal
-
-Önceki adımlar:
-${
-                        if (history.isEmpty()) "Yok" else history.takeLast(5).joinToString("
-")
-                    }
-
-Ekrandaki öğeler:
-$uiSummary
-
-Bir sonraki adımı JSON olarak ver."
-                )
-            )
+val histText = if (history.isEmpty()) "Yok" else history.takeLast(5).joinToString(" | ")
+val prompt = "Kullanıcı komutu: $goal. Önceki adımlar: $histText. Ekrandaki öğeler: $uiSummary. Bir sonraki adımı JSON olarak ver."
+put(JSONObject().put("text", prompt))
             if (!screenshotBase64.isNullOrEmpty()) {
                 put(
                     JSONObject().put(
