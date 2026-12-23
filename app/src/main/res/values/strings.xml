@@ -1,4 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Özay</string>
-    <string name="acc_desc">Ozay sesli komutlarla ekranini okuyup dokunarak kontrol etmeni saglar.</string>
+    <string name="acc_desc">Özay Skydive sesli ve yazılı komutlarla ekranını okuyup dokunarak kontrol etmeni sağlar.</string>
 </resources>

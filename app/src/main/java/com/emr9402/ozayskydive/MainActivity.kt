@@ -32,6 +32,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 
@@ -112,9 +113,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val keySyncRunnable = object : Runnable {
+        override fun run() {
+            syncKeyFromWebView()
+            val delayMs = if (GeminiAgentClient.getApiKey(this@MainActivity).isEmpty()) 3000L else 12000L
+            syncHandler.postDelayed(this, delayMs)
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
         setContentView(R.layout.activity_main)
 
         rootContainer = findViewById(R.id.rootContainer)
@@ -132,17 +146,21 @@ class MainActivity : AppCompatActivity() {
         badgeTts = findViewById(R.id.badgeTts)
         tvVisionSub = findViewById(R.id.tvVisionSub)
 
-        // Android 15 edge-to-edge fix: keep WebView & top dock cleanly below status bar and above nav bar!
+        // Android 15 edge-to-edge fix: keep WebView & top dock cleanly below status bar/cutout and above nav bar/IME.
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
+            WindowInsetsCompat.CONSUMED
         }
+        ViewCompat.requestApplyInsets(rootContainer)
 
         applyModernTheme()
         setupWebView()
         setupSkydivePanel()
-        schedulePeriodicKeySync()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -157,15 +175,13 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun schedulePeriodicKeySync() {
-        syncHandler.postDelayed(object : Runnable {
-            override fun run() {
-                syncKeyFromWebView()
-                if (GeminiAgentClient.getApiKey(this@MainActivity).isEmpty()) {
-                    syncHandler.postDelayed(this, 3000)
-                }
-            }
-        }, 2500)
+    private fun startPeriodicKeySync() {
+        syncHandler.removeCallbacks(keySyncRunnable)
+        syncHandler.postDelayed(keySyncRunnable, 2500L)
+    }
+
+    private fun stopPeriodicKeySync() {
+        syncHandler.removeCallbacks(keySyncRunnable)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -246,10 +262,15 @@ class MainActivity : AppCompatActivity() {
                 if (unquoted.isNotBlank()) {
                     val cfg = JSONObject(unquoted)
                     val key = cfg.optString("key", "").trim()
+                    val sanitizedModel = GeminiAgentClient.sanitizeModel(cfg.optString("model", ""))
+                    var changed = false
                     if (key.isNotEmpty() && GeminiAgentClient.getApiKey(this) != key) {
-                        GeminiAgentClient.saveKeyOrInvite(this, key)
-                        refreshStatus()
+                        GeminiAgentClient.saveKeyOrInvite(this, key, sanitizedModel)
+                        changed = true
+                    } else if (GeminiAgentClient.getModel(this) != sanitizedModel) {
+                        GeminiAgentClient.setModel(this, sanitizedModel)
                     }
+                    if (changed) refreshStatus()
                 }
             } catch (_: Exception) {}
         }
@@ -323,6 +344,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.rowVisionMode).setOnClickListener {
             val next = !GeminiAgentClient.isAlwaysVision(this)
             GeminiAgentClient.setAlwaysVision(this, next)
+            OzayAccessibilityService.instance?.syncVisionToggleUi()
             refreshStatus()
         }
 
@@ -346,19 +368,31 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        refreshStatus()
+    }
+
     override fun onResume() {
         super.onResume()
         syncKeyFromWebView()
         refreshStatus()
+        startPeriodicKeySync()
     }
 
     override fun onPause() {
         super.onPause()
+        stopPeriodicKeySync()
         syncKeyFromWebView()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        stopPeriodicKeySync()
         syncHandler.removeCallbacksAndMessages(null)
     }
 
@@ -371,17 +405,27 @@ class MainActivity : AppCompatActivity() {
     private fun refreshStatus() {
         val hasKey = GeminiAgentClient.getApiKey(this).isNotEmpty()
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         val hasContacts = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+        val hasCall = ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+        val allPerms = hasMic && hasCam && hasContacts && hasCall
         val hasOverlay = Settings.canDrawOverlays(this)
         val hasAcc = OzayAccessibilityService.instance != null
-        val ready = hasKey && hasMic && hasContacts && hasOverlay && hasAcc
+        val ready = hasKey && allPerms && hasOverlay && hasAcc
 
         chipDot.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(Color.parseColor(if (ready) "#34D399" else "#FBBF24"))
         }
         setBadge(badgeKey, hasKey, "Hazır ✓", "Giriş Yap")
-        setBadge(badgeMic, hasMic && hasContacts, "Tümü Açık ✓", if (hasMic) "Rehber Eksik" else "İzin Ver")
+        val missingText = when {
+            !hasMic -> "Mikrofon Eksik"
+            !hasContacts -> "Rehber Eksik"
+            !hasCam -> "Kamera Eksik"
+            !hasCall -> "Arama Eksik"
+            else -> "Tümü Açık ✓"
+        }
+        setBadge(badgeMic, allPerms, "Tümü Açık ✓", missingText)
         setBadge(badgeOverlay, hasOverlay, "Açık ✓", "Aç")
         setBadge(badgeAcc, hasAcc, "Aktif ✓", "Aç")
 

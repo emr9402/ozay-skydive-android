@@ -13,7 +13,7 @@
     <LinearLayout
         android:id="@+id/btnOpenSkydive"
         android:layout_width="wrap_content"
-        android:layout_height="38dp"
+        android:layout_height="40dp"
         android:layout_gravity="bottom|end"
         android:layout_marginEnd="14dp"
         android:layout_marginBottom="88dp"
@@ -229,7 +229,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="1. Mikrofon, Rehber &amp; Arama"
+                        android:text="1. Mikrofon, Kamera, Rehber &amp; Arama"
                         android:textColor="#F1F5F9"
                         android:textSize="13.5sp"
                         android:textStyle="bold" />

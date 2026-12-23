@@ -9,6 +9,8 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 
+class QuotaExceededException(message: String) : RuntimeException(message)
+
 data class AgentAction(
     val action: String,
     val x: Int = 540,
@@ -28,45 +30,62 @@ data class AgentAction(
 
 object GeminiAgentClient {
     private const val PREF = "ozay_skydive_prefs"
-    private const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
-    private val LEGACY_MODEL_REGEX = Regex("^gemini-(1\\.5|2\\.0|2\\.5)-", RegexOption.IGNORE_CASE)
+    const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+    private val LEGACY_MODEL_REGEX = Regex("^(models/)?gemini-(1\\.5|2\\.0|2\\.5)\\b", RegexOption.IGNORE_CASE)
 
     private const val SYSTEM_PROMPT =
-        "Sen Özay Skydive v3 Tam Erişimli Android Süper Ajanısın. Kullanıcının telefonundaki tüm uygulamalara, rehberine, YouTube/YT Music/Spotify/WhatsApp/Instagram/TikTok/Haritalar aramalarına tam hakimsin. " +
+        "Sen Özay Skydive v3.0 Tam Erişimli Android Süper Ajanısın. Kullanıcının telefonundaki tüm uygulamalara, rehberine, YouTube/YT Music/Spotify/WhatsApp/Instagram/TikTok/Haritalar/Chrome/Play Store aramalarına tam hakimsin. " +
         "SADECE geçerli bir JSON nesnesi döndür. Şema: " +
         "{\"action\":\"whatsapp_send\"|\"call_contact\"|\"search_in_app\"|\"scroll_and_find\"|\"open_app\"|\"open_url\"|\"tap\"|\"tap_and_type\"|\"type\"|\"long_press\"|\"swipe\"|\"press_enter\"|\"back\"|\"home\"|\"recents\"|\"notifications\"|\"wait\"|\"need_vision\"|\"done\"," +
         "\"x\":540,\"y\":960,\"text\":\"\",\"app\":\"\",\"contact\":\"\",\"query\":\"\",\"url\":\"\",\"direction\":\"up\"|\"down\"|\"left\"|\"right\",\"submit\":false,\"play\":false,\"auto_send\":true,\"speak\":\"Kısa Türkçe bilgi\"}. " +
-        "SÜPER KISAYOLLAR (bunları HER ZAMAN manuel tıklamaya tercih et!): " +
-        "1) WhatsApp mesajı veya sohbeti: action='whatsapp_send', contact='kişi veya grup adı', text='mesaj (yoksa boş)', auto_send=true. Sistem kişinin numarasını telefon rehberinden anında bulup sohbeti açar ve gönderir; rehberde yoksa WhatsApp içinde arayıp açar! " +
-        "2) Telefon araması: action='call_contact', contact='kişi adı veya numara'. " +
-        "3) YouTube, YT Music, Spotify, Instagram, TikTok, Haritalar, Chrome, Play Store araması veya kanal/şarkı açma: action='search_in_app', app='youtube'|'ytmusic'|'spotify'|'instagram'|'tiktok'|'maps'|'chrome'|'playstore', query='aranacak kanal/şarkı/video/yer', play=true/false. Örneğin Elraenn kanalı veya videosu için DOĞRUDAN search_in_app(app='youtube', query='Elraenn') kullan! " +
-        "4) Bir uygulama açmak için: action='open_app', app='uygulama adı'. " +
-        "5) Ekranda görünmeyen bir sohbeti, kişiyi veya butonu kaydırarak bulup tıklamak için: action='scroll_and_find', text='aranan metin', direction='up'. " +
-        "6) Arama/mesaj kutusuna tıklayıp yazmak için TEK adımda action='tap_and_type', x, y, text, submit=true kullan. " +
-        "7) Koordinatlar piksel cinsindendir; UI listesindeki tam [x,y] merkezlerini kullan. Öğeler yetersizse action='need_vision' iste. " +
-        "8) Kullanıcı konuşurken kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim) önceki kısmı yok say ve SADECE son düzeltilmiş komutu uygula. " +
-        "9) Banka, şifre, ödeme veya kalıcı silme ekranında işlem yapma, action='done' döndür. Görev bitince hemen action='done' ve kısa speak yaz."
+        "KRİTİK GÜVENLİK VE SÜPER KISAYOLLAR (bunları HER ZAMAN manuel tıklamaya tercih et!): " +
+        "1) WhatsApp mesajı veya sohbeti: action='whatsapp_send', contact='kişi veya grup adı', text='mesaj (yoksa boş)', auto_send=true. Sistem kişiyi güvenli Türkçe eşleştirme ile bulur ve göndermeden önce kullanıcıya ZORUNLU onay çubuğu gösterir. " +
+        "2) Telefon araması: action='call_contact', contact='kişi adı veya numara'. Sistem aramadan önce kullanıcıya ZORUNLU onay çubuğu gösterir. " +
+        "3) ASLA WhatsApp'taki gönder butonuna veya arama ekranındaki ara butonuna manuel tap ile basıp kullanıcı onayını atlama! Her zaman whatsapp_send veya call_contact kullan. " +
+        "4) YouTube, YT Music, Spotify, Instagram, TikTok, Haritalar, Chrome, Play Store araması veya kanal/şarkı/video/yer açma: action='search_in_app', app='youtube'|'ytmusic'|'spotify'|'instagram'|'tiktok'|'maps'|'chrome'|'playstore', query='aranacak kanal/şarkı/video/yer', play=true/false. Örn. Elraenn için DOĞRUDAN search_in_app(app='youtube', query='Elraenn') kullan! " +
+        "5) Bir uygulama açmak için: action='open_app', app='uygulama adı'. " +
+        "6) Ekranda görünmeyen bir sohbeti, kanalı veya butonu kaydırarak bulup tıklamak için: action='scroll_and_find', text='aranan metin', direction='up'. " +
+        "7) Arama/mesaj kutusuna tıklayıp yazmak için TEK adımda action='tap_and_type', x, y, text, submit=true kullan. " +
+        "8) Koordinatlar piksel cinsindendir; UI listesindeki tam [x,y] merkezlerini kullan. Öğeler yetersizse action='need_vision' iste. " +
+        "9) Kullanıcı konuşurken kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim, değil) önceki kısmı yok say ve SADECE son düzeltilmiş komutu uygula. " +
+        "10) Banka, şifre, ödeme veya kalıcı silme ekranında işlem yapma, action='done' döndür. Görev bitince hemen action='done' ve kısa speak yaz."
 
     fun sanitizeModel(raw: String?): String {
-        val m = raw?.trim().orEmpty()
-        if (m.isEmpty() || LEGACY_MODEL_REGEX.containsMatchIn(m)) return DEFAULT_MODEL
-        return m
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return DEFAULT_MODEL
+        if (LEGACY_MODEL_REGEX.containsMatchIn(trimmed)) return DEFAULT_MODEL
+        val stripped = if (trimmed.startsWith("models/", ignoreCase = true)) {
+            trimmed.substring(7).trim()
+        } else {
+            trimmed
+        }
+        if (stripped.isEmpty() || LEGACY_MODEL_REGEX.containsMatchIn(stripped)) return DEFAULT_MODEL
+        return stripped
     }
 
-    fun saveKeyOrInvite(ctx: Context, raw: String): Boolean {
+    private fun decodeBase64Flexible(encoded: String): String {
+        val cleaned = encoded.trim()
+        return try {
+            String(Base64.decode(cleaned, Base64.DEFAULT), Charsets.UTF_8)
+        } catch (_: Exception) {
+            String(Base64.decode(cleaned, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP), Charsets.UTF_8)
+        }
+    }
+
+    fun saveKeyOrInvite(ctx: Context, raw: String, explicitModel: String? = null): Boolean {
         val v = raw.trim()
         if (v.isEmpty()) return false
         var key = v
-        var model = DEFAULT_MODEL
+        var model = sanitizeModel(explicitModel)
         if (v.uppercase().startsWith("OZAY-")) {
             try {
-                val decoded = String(Base64.decode(v.substring(5).trim(), Base64.DEFAULT), Charsets.UTF_8)
+                val decoded = decodeBase64Flexible(v.substring(5).trim())
                 val obj = JSONObject(decoded)
                 val k = obj.optString("k", "").trim()
-                if (k.isNotEmpty()) {
-                    key = k
-                    model = sanitizeModel(obj.optString("m", ""))
-                }
+                if (k.isEmpty()) return false
+                key = k
+                val inviteModel = obj.optString("m", "").trim()
+                model = sanitizeModel(inviteModel.ifEmpty { explicitModel })
             } catch (_: Exception) {
                 return false
             }
@@ -83,6 +102,12 @@ object GeminiAgentClient {
 
     fun getModel(ctx: Context): String =
         sanitizeModel(ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("model", DEFAULT_MODEL))
+
+    fun setModel(ctx: Context, model: String?) {
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("model", sanitizeModel(model))
+            .apply()
+    }
 
     fun isAlwaysVision(ctx: Context): Boolean =
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("always_vision", false)
@@ -145,7 +170,7 @@ object GeminiAgentClient {
                 "generationConfig",
                 JSONObject()
                     .put("temperature", 0.15)
-                    .put("maxOutputTokens", 260)
+                    .put("maxOutputTokens", 350)
                     .put("responseMimeType", "application/json")
             )
 
@@ -157,13 +182,28 @@ object GeminiAgentClient {
             readTimeout = 20000
             doOutput = true
         }
-        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
 
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val respText = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
-        if (code == 429) throw RuntimeException("Kota sınırına ulaşıldı (429).")
-        if (code !in 200..299) throw RuntimeException("API $code: ${respText.take(120)}")
+        val code: Int
+        val respText: String
+        try {
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            respText = if (stream != null) {
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+            } else {
+                ""
+            }
+        } finally {
+            conn.disconnect()
+        }
+
+        if (code == 429) {
+            throw QuotaExceededException("Gemini API kotası doldu (429). Biraz bekleyip tekrar dene veya ayarlardan yeni anahtar gir.")
+        }
+        if (code !in 200..299) {
+            throw RuntimeException("API $code: ${respText.take(120)}")
+        }
 
         val respJson = JSONObject(respText)
         val raw = respJson
