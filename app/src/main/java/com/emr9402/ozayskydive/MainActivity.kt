@@ -152,7 +152,7 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript("(function(){try{return localStorage.getItem('cfg')||''}catch(e){return ''}})()") { raw ->
             try {
                 if (raw == null || raw == "null" || raw.length < 4) return@evaluateJavascript
-                val unquoted = JSONObject("{"v":$raw}").getString("v")
+                val unquoted = JSONObject("{\"v\":$raw}").getString("v")
                 if (unquoted.isNotBlank()) {
                     val cfg = JSONObject(unquoted)
                     val key = cfg.optString("key", "").trim()
@@ -229,13 +229,14 @@ class MainActivity : AppCompatActivity() {
         val hasOverlay = Settings.canDrawOverlays(this)
         val hasAcc = OzayAccessibilityService.instance != null
         tvStatus.text = buildString {
-            append("• Anahtar: ").append(if (hasKey) "Kayıtlı ✓" else "Özay'a giriş yapınca otomatik alınır").append('
-')
-            append("• Mikrofon: ").append(if (hasMic) "Açık ✓" else "Kapalı ✗").append('
-')
-            append("• Üstte Göster: ").append(if (hasOverlay) "Açık ✓" else "Kapalı ✗").append('
-')
-            append("• Ekran Kontrolü (Erişilebilirlik): ").append(if (hasAcc) "Aktif ✓" else "Kapalı ✗")
+            appendLine("• Anahtar: " + if (hasKey) "Kayıtlı ✓" else "Özay'a giriş yapınca otomatik alınır")
+
+            appendLine("• Mikrofon: " + if (hasMic) "Açık ✓" else "Kapalı ✗")
+
+            appendLine("• Üstte Göster: " + if (hasOverlay) "Açık ✓" else "Kapalı ✗")
+
+            append("• Ekran Kontrolü (Erişilebilirlik): " + if (hasAcc) "Aktif ✓" else "Kapalı ✗")
+
         }
     }
 }
