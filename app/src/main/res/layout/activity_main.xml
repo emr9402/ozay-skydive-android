@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootContainer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#080B12">
@@ -12,30 +13,30 @@
     <LinearLayout
         android:id="@+id/btnOpenSkydive"
         android:layout_width="wrap_content"
-        android:layout_height="34dp"
-        android:layout_gravity="top|end"
-        android:layout_marginTop="10dp"
-        android:layout_marginEnd="56dp"
+        android:layout_height="38dp"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="14dp"
+        android:layout_marginBottom="88dp"
         android:clickable="true"
-        android:elevation="6dp"
+        android:elevation="8dp"
         android:focusable="true"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp">
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp">
 
         <View
             android:id="@+id/chipDot"
-            android:layout_width="7dp"
-            android:layout_height="7dp"
-            android:layout_marginEnd="6dp" />
+            android:layout_width="8dp"
+            android:layout_height="8dp"
+            android:layout_marginEnd="7dp" />
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="✦ Skydive"
-            android:textColor="#E2F4FF"
-            android:textSize="12sp"
+            android:textColor="#E8F6FF"
+            android:textSize="12.5sp"
             android:textStyle="bold" />
     </LinearLayout>
 
@@ -43,10 +44,10 @@
         android:id="@+id/skydivePanel"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#F5080B12"
+        android:background="#F7080B12"
         android:clipToPadding="false"
         android:paddingStart="18dp"
-        android:paddingTop="24dp"
+        android:paddingTop="18dp"
         android:paddingEnd="18dp"
         android:paddingBottom="32dp"
         android:visibility="gone">
@@ -80,7 +81,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="2dp"
-                        android:text="v2.0 · Turbo Hibrit Ekran Ajanı"
+                        android:text="v3.0 · Tam Erişimli Süper Ajan"
                         android:textColor="#8AD8FF"
                         android:textSize="12.5sp" />
                 </LinearLayout>
@@ -102,7 +103,7 @@
                 android:id="@+id/btnToggleBubble"
                 android:layout_width="match_parent"
                 android:layout_height="54dp"
-                android:layout_marginTop="18dp"
+                android:layout_marginTop="16dp"
                 android:clickable="true"
                 android:elevation="8dp"
                 android:focusable="true"
@@ -140,7 +141,7 @@
                         android:layout_width="0dp"
                         android:layout_height="44dp"
                         android:layout_weight="1"
-                        android:hint="Örn: YouTube aç ve lo-fi çal"
+                        android:hint="Örn: WhatsApp Eymeniga selam yaz"
                         android:imeOptions="actionSend"
                         android:inputType="text"
                         android:paddingStart="12dp"
@@ -178,7 +179,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="İZİNLER VE DURUM"
+                    android:text="TAM ERİŞİM İZİNLERİ"
                     android:textColor="#8AD8FF"
                     android:textSize="11sp"
                     android:textStyle="bold" />
@@ -228,7 +229,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="1. Mikrofon &amp; Kamera"
+                        android:text="1. Mikrofon, Rehber &amp; Arama"
                         android:textColor="#F1F5F9"
                         android:textSize="13.5sp"
                         android:textStyle="bold" />
@@ -452,7 +453,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="Özay sohbetine giriş yaptıysan anahtar otomatik alınır; istersen ayrı bir anahtar da kaydedebilirsin."
+                    android:text="Özay sohbetine giriş yaptıysan anahtar otomatik senkronize edilir; dilersen ayrı bir anahtar da kaydedebilirsin."
                     android:textColor="#94A3B8"
                     android:textSize="12sp" />
 
