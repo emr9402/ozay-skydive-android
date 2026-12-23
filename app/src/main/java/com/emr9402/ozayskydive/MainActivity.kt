@@ -52,6 +52,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var badgeVision: TextView
     private lateinit var badgeTts: TextView
     private lateinit var tvVisionSub: TextView
+    private lateinit var tvVersionSub: TextView
+    private lateinit var tvCurrentVersion: TextView
+    private lateinit var badgeUpdate: TextView
 
     private val syncHandler = Handler(Looper.getMainLooper())
     private var fileCallback: ValueCallback<Array<Uri>>? = null
@@ -102,7 +105,7 @@ class MainActivity : AppCompatActivity() {
         btnToggleBubble.background = makeGradient("#FF38BDF8", "#FF4F7DF3", "#FF8B5CF6", 16)
         findViewById<View>(R.id.btnRunQuickCmd).background = makeGradient("#FF38BDF8", "#FF4F7DF3", "#FF8B5CF6", 14)
 
-        listOf(R.id.cardQuick, R.id.cardPerms, R.id.cardPerf, R.id.cardKey).forEach { id ->
+        listOf(R.id.cardQuick, R.id.cardPerms, R.id.cardPerf, R.id.cardUpdate, R.id.cardKey).forEach { id ->
             findViewById<View>(id).background = makeBox("#FF121724", "#268AD8FF", 20)
         }
         listOf(R.id.etQuickCmd, R.id.etKey).forEach { id ->
@@ -111,6 +114,7 @@ class MainActivity : AppCompatActivity() {
         listOf(R.id.btnPermMic, R.id.btnPermOverlay, R.id.btnPermAcc, R.id.btnSaveKey).forEach { id ->
             findViewById<View>(id).background = makeBox("#FF1A2234", "#3394A3B8", 14)
         }
+        findViewById<View>(R.id.btnCheckUpdate).background = makeBox("#FF1A2234", "#338AD8FF", 14)
     }
 
     private val keySyncRunnable = object : Runnable {
@@ -145,6 +149,14 @@ class MainActivity : AppCompatActivity() {
         badgeVision = findViewById(R.id.badgeVision)
         badgeTts = findViewById(R.id.badgeTts)
         tvVisionSub = findViewById(R.id.tvVisionSub)
+        tvVersionSub = findViewById(R.id.tvVersionSub)
+        tvCurrentVersion = findViewById(R.id.tvCurrentVersion)
+        badgeUpdate = findViewById(R.id.badgeUpdate)
+
+        tvVersionSub.text = "v${BuildConfig.VERSION_NAME} · Tam Erişimli Süper Ajan"
+        tvCurrentVersion.text = "Mevcut Sürüm: v${BuildConfig.VERSION_NAME}"
+        badgeUpdate.background = makeBox("#2638BDF8", "#6638BDF8", 999)
+        badgeUpdate.setTextColor(Color.parseColor("#8AD8FF"))
 
         // Android 15 edge-to-edge fix: keep WebView & top dock cleanly below status bar/cutout and above nav bar/IME.
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
@@ -161,6 +173,10 @@ class MainActivity : AppCompatActivity() {
         applyModernTheme()
         setupWebView()
         setupSkydivePanel()
+
+        UpdateChecker.checkForUpdates(this, silent = true) { label, hasUpdate ->
+            applyUpdateBadge(label, hasUpdate)
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -354,6 +370,12 @@ class MainActivity : AppCompatActivity() {
             refreshStatus()
         }
 
+        findViewById<View>(R.id.btnCheckUpdate).setOnClickListener {
+            UpdateChecker.checkForUpdates(this, silent = false) { label, hasUpdate ->
+                applyUpdateBadge(label, hasUpdate)
+            }
+        }
+
         btnToggleBubble.setOnClickListener {
             val svc = OzayAccessibilityService.instance
             if (svc == null) {
@@ -364,6 +386,24 @@ class MainActivity : AppCompatActivity() {
                 syncKeyFromWebView()
                 svc.toggleOverlay()
                 skydivePanel.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun applyUpdateBadge(label: String, hasUpdate: Boolean) {
+        badgeUpdate.text = label
+        when {
+            hasUpdate -> {
+                badgeUpdate.background = makeBox("#26F59E0B", "#66F59E0B", 999)
+                badgeUpdate.setTextColor(Color.parseColor("#FBBF24"))
+            }
+            label.contains("✓") -> {
+                badgeUpdate.background = makeBox("#2610B981", "#6610B981", 999)
+                badgeUpdate.setTextColor(Color.parseColor("#34D399"))
+            }
+            else -> {
+                badgeUpdate.background = makeBox("#2638BDF8", "#6638BDF8", 999)
+                badgeUpdate.setTextColor(Color.parseColor("#8AD8FF"))
             }
         }
     }
@@ -382,6 +422,7 @@ class MainActivity : AppCompatActivity() {
         syncKeyFromWebView()
         refreshStatus()
         startPeriodicKeySync()
+        UpdateChecker.resumePendingInstallIfPermitted(this)
     }
 
     override fun onPause() {

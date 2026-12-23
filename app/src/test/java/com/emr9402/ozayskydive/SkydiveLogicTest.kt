@@ -238,5 +238,64 @@ class SkydiveLogicTest {
             VoiceConfirmParser.parseCandidateChoice("iptal", candidates)
         )
     }
+
+    @Test
+    fun updateCheckerTagParsingTests() {
+        assertEquals(18, UpdateChecker.parseVersionCodeFromTag("v3.18"))
+        assertEquals(25, UpdateChecker.parseVersionCodeFromTag("V3.25"))
+        assertEquals(10, UpdateChecker.parseVersionCodeFromTag("3.10"))
+        assertEquals(12, UpdateChecker.parseVersionCodeFromTag("v12"))
+        assertEquals(null, UpdateChecker.parseVersionCodeFromTag(""))
+        assertEquals(null, UpdateChecker.parseVersionCodeFromTag("latest"))
+        assertEquals(null, UpdateChecker.parseVersionCodeFromTag("beta-rc"))
+    }
+
+    @Test
+    fun updateCheckerReleaseJsonTests() {
+        val preferredJson = """
+            {
+              "tag_name": "v3.22",
+              "draft": false,
+              "prerelease": false,
+              "body": "Hata düzeltmeleri\nPerformans artışı",
+              "assets": [
+                {"name": "checksums.txt", "browser_download_url": "https://example.com/checksums.txt", "size": 120},
+                {"name": "other-debug.apk", "browser_download_url": "https://example.com/other.apk", "size": 5000000},
+                {"name": "ozay-skydive.apk", "browser_download_url": "https://example.com/ozay-skydive.apk", "size": 6123456}
+              ]
+            }
+        """.trimIndent()
+        val parsed = UpdateChecker.parseLatestReleaseJson(preferredJson)
+        assertTrue(parsed != null)
+        assertEquals("v3.22", parsed!!.tagName)
+        assertEquals(22, parsed.versionCode)
+        assertEquals("ozay-skydive.apk", parsed.apkName)
+        assertEquals("https://example.com/ozay-skydive.apk", parsed.apkDownloadUrl)
+        assertEquals(6123456L, parsed.apkSizeBytes)
+
+        val fallbackJson = """
+            {
+              "tag_name": "v3.23",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {"name": "custom-build.apk", "browser_download_url": "https://example.com/custom-build.apk", "size": 4000000}
+              ]
+            }
+        """.trimIndent()
+        val fallback = UpdateChecker.parseLatestReleaseJson(fallbackJson)
+        assertEquals("custom-build.apk", fallback?.apkName)
+        assertEquals(23, fallback?.versionCode)
+
+        val draftJson = """{"tag_name":"v3.99","draft":true,"prerelease":false,"assets":[{"name":"ozay-skydive.apk","browser_download_url":"https://example.com/a.apk","size":100}]}"""
+        assertEquals(null, UpdateChecker.parseLatestReleaseJson(draftJson))
+
+        val preJson = """{"tag_name":"v3.99","draft":false,"prerelease":true,"assets":[{"name":"ozay-skydive.apk","browser_download_url":"https://example.com/a.apk","size":100}]}"""
+        assertEquals(null, UpdateChecker.parseLatestReleaseJson(preJson))
+
+        val noApkJson = """{"tag_name":"v3.99","draft":false,"prerelease":false,"assets":[{"name":"notes.txt","browser_download_url":"https://example.com/n.txt","size":100}]}"""
+        assertEquals(null, UpdateChecker.parseLatestReleaseJson(noApkJson))
+    }
 }
+
 
