@@ -8,96 +8,96 @@ import org.junit.Test
 class SkydiveLogicTest {
 
     private val sampleContacts = listOf(
-        ContactMatcher.RawContact("Eymeniga", "0532 111 12 34"),
-        ContactMatcher.RawContact("Ahmet Yılmaz", "+90 533 222 33 44"),
-        ContactMatcher.RawContact("Ahmet Kaya", "0534 555 66 77"),
-        ContactMatcher.RawContact("Mehmet Demir", "0535 888 99 00"),
-        ContactMatcher.RawContact("Ayşe Öztürk", "0536 123 45 67"),
-        ContactMatcher.RawContact("Aysu Çelik", "0537 234 56 78"),
-        ContactMatcher.RawContact("Ali", "0538 345 67 89"),
-        ContactMatcher.RawContact("Alper Aydın", "0539 456 78 90"),
-        ContactMatcher.RawContact("Şule Çağlar", "0542 000 11 22"),
-        ContactMatcher.RawContact("İsmail Şahin", "0543 333 44 55"),
-        ContactMatcher.RawContact("İsmail Şahin", "+905433334455"),
-        ContactMatcher.RawContact("Can", "0544 111 22 33"),
-        ContactMatcher.RawContact("Can", "0544 999 88 77")
+        ContactMatcher.RawContact("KisiAlfa", "0532 111 12 34"),
+        ContactMatcher.RawContact("Ornek Bir", "+90 533 222 33 44"),
+        ContactMatcher.RawContact("Ornek Iki", "0534 555 66 77"),
+        ContactMatcher.RawContact("Guney Test", "0535 888 99 00"),
+        ContactMatcher.RawContact("Masa Kayit", "0536 123 45 67"),
+        ContactMatcher.RawContact("Kasa Kayit", "0537 234 56 78"),
+        ContactMatcher.RawContact("Ab", "0538 345 67 89"),
+        ContactMatcher.RawContact("Abakus Destek", "0539 456 78 90"),
+        ContactMatcher.RawContact("Özgür Şehir", "0542 000 11 22"),
+        ContactMatcher.RawContact("İşık Çınar", "0543 333 44 55"),
+        ContactMatcher.RawContact("İşık Çınar", "+905433334455"),
+        ContactMatcher.RawContact("Birim", "0544 111 22 33"),
+        ContactMatcher.RawContact("Birim", "0544 999 88 77")
     )
 
     @Test
     fun exactAndTurkishFoldedMatch() {
-        val res1 = ContactMatcher.matchContacts("eymeniga", sampleContacts)
+        val res1 = ContactMatcher.matchContacts("kisialfa", sampleContacts)
         assertTrue(res1 is ContactMatcher.ContactMatchResult.ExactSingle)
-        assertEquals("Eymeniga", (res1 as ContactMatcher.ContactMatchResult.ExactSingle).candidate.displayName)
+        assertEquals("KisiAlfa", (res1 as ContactMatcher.ContactMatchResult.ExactSingle).candidate.displayName)
         assertEquals("905321111234", res1.candidate.normalizedPhone)
 
-        val res2 = ContactMatcher.matchContacts("sule caglar", sampleContacts)
+        val res2 = ContactMatcher.matchContacts("ozgur sehir", sampleContacts)
         assertTrue(res2 is ContactMatcher.ContactMatchResult.ExactSingle)
-        assertEquals("Şule Çağlar", (res2 as ContactMatcher.ContactMatchResult.ExactSingle).candidate.displayName)
+        assertEquals("Özgür Şehir", (res2 as ContactMatcher.ContactMatchResult.ExactSingle).candidate.displayName)
 
-        val res3 = ContactMatcher.matchContacts("ahmet yilmaz", sampleContacts)
+        val res3 = ContactMatcher.matchContacts("ornek bir", sampleContacts)
         assertTrue(res3 is ContactMatcher.ContactMatchResult.ExactSingle)
-        assertEquals("Ahmet Yılmaz", (res3 as ContactMatcher.ContactMatchResult.ExactSingle).candidate.displayName)
+        assertEquals("Ornek Bir", (res3 as ContactMatcher.ContactMatchResult.ExactSingle).candidate.displayName)
     }
 
     @Test
     fun rejectsShortReverseContainsAndMidWordContains() {
-        assertEquals(ContactMatcher.ContactMatchResult.NotFound, ContactMatcher.matchContacts("A", sampleContacts))
-        assertEquals(ContactMatcher.ContactMatchResult.NotFound, ContactMatcher.matchContacts("men", sampleContacts))
-        assertEquals(ContactMatcher.ContactMatchResult.NotFound, ContactMatcher.matchContacts("miga", sampleContacts))
+        assertEquals(ContactMatcher.ContactMatchResult.NotFound, ContactMatcher.matchContacts("K", sampleContacts))
+        assertEquals(ContactMatcher.ContactMatchResult.NotFound, ContactMatcher.matchContacts("sial", sampleContacts))
+        assertEquals(ContactMatcher.ContactMatchResult.NotFound, ContactMatcher.matchContacts("alfa", sampleContacts))
         assertEquals(ContactMatcher.ContactMatchResult.NotFound, ContactMatcher.matchContacts("z", sampleContacts))
     }
 
     @Test
     fun rejectsLowSimilarityAndShortFuzzyQueries() {
-        // "Ahmet" vs "Mehmet" similarity is 4/6 = 0.66 < 0.80 (Ahmet matches Tier 1, so test against Mehmet-only list)
-        val ahmetVsMehmet = ContactMatcher.matchContacts(
-            "Mehmet",
-            listOf(ContactMatcher.RawContact("Ahmet", "05321112233"))
+        // "Kuzey" vs "Guney" similarity is 3/5 = 0.60 < 0.80
+        val lowSimFive = ContactMatcher.matchContacts(
+            "Kuzey",
+            listOf(ContactMatcher.RawContact("Guney", "05321112233"))
         )
-        assertEquals(ContactMatcher.ContactMatchResult.NotFound, ahmetVsMehmet)
+        assertEquals(ContactMatcher.ContactMatchResult.NotFound, lowSimFive)
 
-        // "Ayse" vs "Aysu" similarity is 3/4 = 0.75 < 0.80
-        val ayseVsAysu = ContactMatcher.matchContacts(
-            "Ayşe",
-            listOf(ContactMatcher.RawContact("Aysu", "05321112233"))
+        // "Masa" vs "Kasa" similarity is 3/4 = 0.75 < 0.80
+        val lowSimFour = ContactMatcher.matchContacts(
+            "Masa",
+            listOf(ContactMatcher.RawContact("Kasa", "05321112233"))
         )
-        assertEquals(ContactMatcher.ContactMatchResult.NotFound, ayseVsAysu)
+        assertEquals(ContactMatcher.ContactMatchResult.NotFound, lowSimFour)
 
-        // < 4 char query must NOT fuzzy match "Alper"
+        // < 4 char query must NOT fuzzy match "Abakus"
         val shortNonFuzzy = ContactMatcher.matchContacts(
-            "Alx",
-            listOf(ContactMatcher.RawContact("Alper", "05321112233"))
+            "Abx",
+            listOf(ContactMatcher.RawContact("Abakus", "05321112233"))
         )
         assertEquals(ContactMatcher.ContactMatchResult.NotFound, shortNonFuzzy)
 
-        // "Ali" exact-matches "Ali" only, NOT "Alper"
-        val aliExact = ContactMatcher.matchContacts("Ali", sampleContacts)
-        assertTrue(aliExact is ContactMatcher.ContactMatchResult.ExactSingle)
-        assertEquals("Ali", (aliExact as ContactMatcher.ContactMatchResult.ExactSingle).candidate.displayName)
+        // "Ab" exact-matches "Ab" only, NOT "Abakus Destek" (single-token prefix requires >= 3 chars)
+        val shortExact = ContactMatcher.matchContacts("Ab", sampleContacts)
+        assertTrue(shortExact is ContactMatcher.ContactMatchResult.ExactSingle)
+        assertEquals("Ab", (shortExact as ContactMatcher.ContactMatchResult.ExactSingle).candidate.displayName)
     }
 
     @Test
     fun acceptsHighSimilarityTypoForFourPlusChars() {
-        val res = ContactMatcher.matchContacts("Eymenigaa", sampleContacts)
+        val res = ContactMatcher.matchContacts("KisiAlfaa", sampleContacts)
         assertTrue(res is ContactMatcher.ContactMatchResult.ExactSingle)
-        assertEquals("Eymeniga", (res as ContactMatcher.ContactMatchResult.ExactSingle).candidate.displayName)
+        assertEquals("KisiAlfa", (res as ContactMatcher.ContactMatchResult.ExactSingle).candidate.displayName)
     }
 
     @Test
     fun ambiguousCandidatesDeduplicationAndDistinctNumbers() {
-        val multiAhmet = ContactMatcher.matchContacts("Ahmet", sampleContacts)
-        assertTrue(multiAhmet is ContactMatcher.ContactMatchResult.Ambiguous)
-        assertEquals(2, (multiAhmet as ContactMatcher.ContactMatchResult.Ambiguous).candidates.size)
+        val multiOrnek = ContactMatcher.matchContacts("Ornek", sampleContacts)
+        assertTrue(multiOrnek is ContactMatcher.ContactMatchResult.Ambiguous)
+        assertEquals(2, (multiOrnek as ContactMatcher.ContactMatchResult.Ambiguous).candidates.size)
 
         // Duplicate same number collapsed into single entry
-        val dedupIsmail = ContactMatcher.matchContacts("ismail sahin", sampleContacts)
-        assertTrue(dedupIsmail is ContactMatcher.ContactMatchResult.ExactSingle)
-        assertEquals("İsmail Şahin", (dedupIsmail as ContactMatcher.ContactMatchResult.ExactSingle).candidate.displayName)
+        val dedupIsik = ContactMatcher.matchContacts("isik cinar", sampleContacts)
+        assertTrue(dedupIsik is ContactMatcher.ContactMatchResult.ExactSingle)
+        assertEquals("İşık Çınar", (dedupIsik as ContactMatcher.ContactMatchResult.ExactSingle).candidate.displayName)
 
         // Distinct phone numbers for same name remain Ambiguous so user can pick
-        val multiCan = ContactMatcher.matchContacts("Can", sampleContacts)
-        assertTrue(multiCan is ContactMatcher.ContactMatchResult.Ambiguous)
-        assertEquals(2, (multiCan as ContactMatcher.ContactMatchResult.Ambiguous).candidates.size)
+        val multiBirim = ContactMatcher.matchContacts("Birim", sampleContacts)
+        assertTrue(multiBirim is ContactMatcher.ContactMatchResult.Ambiguous)
+        assertEquals(2, (multiBirim as ContactMatcher.ContactMatchResult.Ambiguous).candidates.size)
     }
 
     @Test
@@ -115,13 +115,13 @@ class SkydiveLogicTest {
 
     @Test
     fun safeUiLabelMatching() {
-        assertTrue(ContactMatcher.matchesUiLabelSafely("Eymeniga", "Eymeniga"))
-        assertTrue(ContactMatcher.matchesUiLabelSafely("aile grubu", "Aile Grubu (12 kişi)"))
-        assertTrue(ContactMatcher.matchesUiLabelSafely("Eymenigaa", "Eymeniga"))
-        assertTrue(ContactMatcher.matchesUiLabelSafely("eymen", "Eymeniga"))
-        assertFalse(ContactMatcher.matchesUiLabelSafely("men", "Eymeniga"))
-        assertFalse(ContactMatcher.matchesUiLabelSafely("a", "Ahmet Yılmaz"))
-        assertFalse(ContactMatcher.matchesUiLabelSafely("Ahmet", "Mehmet"))
+        assertTrue(ContactMatcher.matchesUiLabelSafely("KisiAlfa", "KisiAlfa"))
+        assertTrue(ContactMatcher.matchesUiLabelSafely("grup a", "Grup A (12 üye)"))
+        assertTrue(ContactMatcher.matchesUiLabelSafely("KisiAlfaa", "KisiAlfa"))
+        assertTrue(ContactMatcher.matchesUiLabelSafely("kisi", "KisiAlfa"))
+        assertFalse(ContactMatcher.matchesUiLabelSafely("sial", "KisiAlfa"))
+        assertFalse(ContactMatcher.matchesUiLabelSafely("k", "Ornek Bir"))
+        assertFalse(ContactMatcher.matchesUiLabelSafely("Kuzey", "Guney"))
     }
 
     @Test
@@ -131,9 +131,9 @@ class SkydiveLogicTest {
         assertEquals("Spotify aç", TurkishText.resolveSelfCorrection("TikTok aç hayır Spotify aç"))
         assertEquals("geri git", TurkishText.resolveSelfCorrection("ana ekrana dön dur geri git"))
         assertEquals("Ayarları aç", TurkishText.resolveSelfCorrection("Kamera aç vazgeçtim Ayarları aç"))
-        assertEquals("Elraenn ara", TurkishText.resolveSelfCorrection("Müzik değil Elraenn ara"))
+        assertEquals("Kanal ara", TurkishText.resolveSelfCorrection("Müzik değil Kanal ara"))
         // Dotted uppercase İ index stability test
-        assertEquals("İsmail'i ara", TurkishText.resolveSelfCorrection("İİİ Ahmet değil İsmail'i ara"))
+        assertEquals("İşık'ı ara", TurkishText.resolveSelfCorrection("İİİ Birim değil İşık'ı ara"))
     }
 
     @Test

@@ -30,6 +30,7 @@ data class AgentAction(
 
 object GeminiAgentClient {
     private const val PREF = "ozay_skydive_prefs"
+    private const val PREF_TTS_DEFAULT_OFF_V1 = "tts_default_off_v1"
     const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
     private val LEGACY_MODEL_REGEX = Regex("^(models/)?gemini-(1\\.5|2\\.0|2\\.5)\\b", RegexOption.IGNORE_CASE)
 
@@ -42,7 +43,7 @@ object GeminiAgentClient {
         "1) WhatsApp mesajı veya sohbeti: action='whatsapp_send', contact='kişi veya grup adı', text='mesaj (yoksa boş)', auto_send=true. Sistem kişiyi güvenli Türkçe eşleştirme ile bulur ve göndermeden önce kullanıcıya ZORUNLU onay çubuğu gösterir. " +
         "2) Telefon araması: action='call_contact', contact='kişi adı veya numara'. Sistem aramadan önce kullanıcıya ZORUNLU onay çubuğu gösterir. " +
         "3) ASLA WhatsApp'taki gönder butonuna veya arama ekranındaki ara butonuna manuel tap ile basıp kullanıcı onayını atlama! Her zaman whatsapp_send veya call_contact kullan. " +
-        "4) YouTube, YT Music, Spotify, Instagram, TikTok, Haritalar, Chrome, Play Store araması veya kanal/şarkı/video/yer açma: action='search_in_app', app='youtube'|'ytmusic'|'spotify'|'instagram'|'tiktok'|'maps'|'chrome'|'playstore', query='aranacak kanal/şarkı/video/yer', play=true/false. Örn. Elraenn için DOĞRUDAN search_in_app(app='youtube', query='Elraenn') kullan! " +
+        "4) YouTube, YT Music, Spotify, Instagram, TikTok, Haritalar, Chrome, Play Store araması veya kanal/şarkı/video/yer açma: action='search_in_app', app='youtube'|'ytmusic'|'spotify'|'instagram'|'tiktok'|'maps'|'chrome'|'playstore', query='aranacak kanal/şarkı/video/yer', play=true/false. Örn. YouTube kanal veya video araması için DOĞRUDAN search_in_app(app='youtube', query='aranan kanal') kullan! " +
         "5) Bir uygulama açmak için: action='open_app', app='uygulama adı'. " +
         "6) Ekranda görünmeyen bir sohbeti, kanalı veya butonu kaydırarak bulup tıklamak için: action='scroll_and_find', text='aranan metin', direction='up'. " +
         "7) Arama/mesaj kutusuna tıklayıp yazmak için TEK adımda action='tap_and_type', x, y, text, submit=true kullan. " +
@@ -118,12 +119,22 @@ object GeminiAgentClient {
             .apply()
     }
 
-    fun isTtsEnabled(ctx: Context): Boolean =
-        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("tts_enabled", true)
+    fun isTtsEnabled(ctx: Context): Boolean {
+        val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        if (!sp.getBoolean(PREF_TTS_DEFAULT_OFF_V1, false)) {
+            sp.edit()
+                .putBoolean("tts_enabled", false)
+                .putBoolean(PREF_TTS_DEFAULT_OFF_V1, true)
+                .apply()
+            return false
+        }
+        return sp.getBoolean("tts_enabled", false)
+    }
 
     fun setTtsEnabled(ctx: Context, enabled: Boolean) {
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
             .putBoolean("tts_enabled", enabled)
+            .putBoolean(PREF_TTS_DEFAULT_OFF_V1, true)
             .apply()
     }
 
