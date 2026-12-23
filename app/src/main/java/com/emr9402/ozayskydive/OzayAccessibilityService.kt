@@ -1,7 +1,9 @@
 package com.emr9402.ozayskydive
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.SearchManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -18,6 +20,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -37,13 +41,16 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.min
 
 class OzayAccessibilityService : AccessibilityService() {
 
@@ -60,7 +67,9 @@ class OzayAccessibilityService : AccessibilityService() {
             "yt" to listOf("com.google.android.youtube"),
             "youtube music" to listOf("com.google.android.apps.youtube.music"),
             "yt music" to listOf("com.google.android.apps.youtube.music"),
+            "ytmusic" to listOf("com.google.android.apps.youtube.music"),
             "spotify" to listOf("com.spotify.music"),
+            "spoti" to listOf("com.spotify.music"),
             "tiktok" to listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill"),
             "chrome" to listOf("com.android.chrome"),
             "ayarlar" to listOf("com.android.settings"),
@@ -75,6 +84,7 @@ class OzayAccessibilityService : AccessibilityService() {
             "twitter" to listOf("com.twitter.android"),
             "x" to listOf("com.twitter.android"),
             "play store" to listOf("com.android.vending"),
+            "playstore" to listOf("com.android.vending"),
             "mesajlar" to listOf("com.google.android.apps.messaging", "com.samsung.android.messaging"),
             "telefon" to listOf("com.samsung.android.dialer", "com.google.android.dialer"),
             "hesap makinesi" to listOf("com.sec.android.app.popupcalculator", "com.google.android.calculator"),
@@ -183,7 +193,7 @@ class OzayAccessibilityService : AccessibilityService() {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = dm.widthPixels - dp(68)
-            y = (dm.heightPixels * 0.24f).toInt()
+            y = (dm.heightPixels * 0.28f).toInt()
         }
         overlayParams = params
 
@@ -191,7 +201,6 @@ class OzayAccessibilityService : AccessibilityService() {
             orientation = LinearLayout.VERTICAL
         }
 
-        // 1) Compact Glowing Orb (default docked state)
         val orb = TextView(this).apply {
             text = "✦"
             textSize = 22f
@@ -209,7 +218,6 @@ class OzayAccessibilityService : AccessibilityService() {
         }
         orbView = orb
 
-        // 2) Expanded Glassmorphic Dynamic Pill
         val pill = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -225,16 +233,13 @@ class OzayAccessibilityService : AccessibilityService() {
         }
         pillContainer = pill
 
-        // Top status row
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
         val dot = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
-                marginEnd = dp(8)
-            }
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#34D399"))
@@ -243,7 +248,7 @@ class OzayAccessibilityService : AccessibilityService() {
         statusDot = dot
 
         val status = TextView(this).apply {
-            text = "Özay Skydive Hazır"
+            text = "Özay Skydive v3 Hazır"
             setTextColor(Color.parseColor("#E8F6FF"))
             textSize = 12.5f
             setTypeface(null, Typeface.BOLD)
@@ -256,9 +261,7 @@ class OzayAccessibilityService : AccessibilityService() {
             closeInputMode()
             expandPill(false)
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(dp(28), dp(26)).apply {
-                marginStart = dp(10)
-            }
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(26)).apply { marginStart = dp(10) }
             setPadding(0, 0, 0, 0)
         }
 
@@ -266,7 +269,6 @@ class OzayAccessibilityService : AccessibilityService() {
         headerRow.addView(status)
         headerRow.addView(btnMin)
 
-        // Action buttons row
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -282,12 +284,10 @@ class OzayAccessibilityService : AccessibilityService() {
         val typeBtn = makeChip("⌨️ Yaz", "#1A2234", "#CBD5E1") {
             toggleInputMode()
         }.apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+                marginStart = dp(6)
+            }
         }
-        val typeLp = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)
-        ).apply { marginStart = dp(6) }
-        typeBtn.layoutParams = typeLp
 
         val visionBtn = makeChip(if (GeminiAgentClient.isAlwaysVision(this)) "👁" else "⚡", "#1A2234", "#8AD8FF") {
             val next = !GeminiAgentClient.isAlwaysVision(this)
@@ -314,7 +314,6 @@ class OzayAccessibilityService : AccessibilityService() {
         btnRow.addView(visionBtn)
         btnRow.addView(stop)
 
-        // Inline Text Command Row (hidden until ⌨️ Yaz is tapped)
         val inRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -444,7 +443,6 @@ class OzayAccessibilityService : AccessibilityService() {
                     if (!moved) {
                         onTap()
                     } else {
-                        // Snap orb smoothly to nearest screen edge
                         val dm = resources.displayMetrics
                         params.x = if (params.x + dp(27) < dm.widthPixels / 2) dp(10) else dm.widthPixels - dp(64)
                         try { wm?.updateViewLayout(root, params) } catch (_: Exception) {}
@@ -620,11 +618,7 @@ class OzayAccessibilityService : AccessibilityService() {
             return
         }
         if (listeningSession.get()) {
-            if (voiceBuffer.isNotBlank()) {
-                commitVoiceBuffer()
-            } else {
-                stopTask()
-            }
+            if (voiceBuffer.isNotBlank()) commitVoiceBuffer() else stopTask()
             return
         }
         mainHandler.post {
@@ -657,16 +651,31 @@ class OzayAccessibilityService : AccessibilityService() {
         mainHandler.post {
             speechRecognizer?.cancel()
             btnMic?.text = "🎤 Konuş"
-            val cmd = voiceBuffer.toString().trim()
+            val cmd = fixSpeechTypos(voiceBuffer.toString().trim())
             voiceBuffer.clear()
             if (cmd.isNotEmpty()) {
                 setStatus("⚡ $cmd", "#38BDF8")
                 runGoal(cmd)
             } else {
                 btnStop?.visibility = View.GONE
-                setStatus("Özay Skydive Hazır", "#34D399")
+                setStatus("Özay Skydive v3 Hazır", "#34D399")
             }
         }
+    }
+
+    private fun fixSpeechTypos(raw: String): String {
+        var s = raw
+        val fixes = listOf(
+            Regex("\\b(elraen|elran|elren|elrayn|elraenn|el rain)\\b", RegexOption.IGNORE_CASE) to "Elraenn",
+            Regex("\\b(yutup|yutub|yotub|yutüp)\\b", RegexOption.IGNORE_CASE) to "YouTube",
+            Regex("\\b(spotifay|spoti|ispotify)\\b", RegexOption.IGNORE_CASE) to "Spotify",
+            Regex("\\b(vatsap|vatsapp|watsap|watsapp)\\b", RegexOption.IGNORE_CASE) to "WhatsApp",
+            Regex("\\b(instigram|instgram)\\b", RegexOption.IGNORE_CASE) to "Instagram"
+        )
+        for ((rx, rep) in fixes) {
+            s = rx.replace(s, rep)
+        }
+        return s.trim()
     }
 
     private fun listenNextChunk() {
@@ -691,7 +700,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                         if (partial.isNotEmpty()) {
                             commitRunnable?.let { mainHandler.removeCallbacks(it) }
-                            val preview = (voiceBuffer.toString().trim() + " " + partial).trim()
+                            val preview = fixSpeechTypos((voiceBuffer.toString().trim() + " " + partial).trim())
                             setStatus("🎤 $preview", "#34D399")
                         }
                     }
@@ -699,16 +708,14 @@ class OzayAccessibilityService : AccessibilityService() {
                         if (!listeningSession.get()) return
                         if (voiceBuffer.isNotBlank()) {
                             commitVoiceBuffer()
-                        } else if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                            listeningSession.set(false)
-                            btnMic?.text = "🎤 Konuş"
-                            btnStop?.visibility = View.GONE
-                            setStatus("Ses duyulmadı", "#F59E0B")
                         } else {
                             listeningSession.set(false)
                             btnMic?.text = "🎤 Konuş"
                             btnStop?.visibility = View.GONE
-                            setStatus("Ses alınamadı ($error)", "#F59E0B")
+                            setStatus(
+                                if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) "Ses duyulmadı" else "Ses alınamadı ($error)",
+                                "#F59E0B"
+                            )
                         }
                     }
                     override fun onResults(results: Bundle?) {
@@ -716,7 +723,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         val chunk = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                         if (chunk.isNotEmpty()) {
                             if (voiceBuffer.isNotEmpty()) voiceBuffer.append(" ")
-                            voiceBuffer.append(chunk)
+                            voiceBuffer.append(fixSpeechTypos(chunk))
                             setStatus("🎤 ${voiceBuffer.toString().trim()} · devam edebilirsin", "#34D399")
                             scheduleVoiceCommit()
                             mainHandler.postDelayed({
@@ -737,12 +744,292 @@ class OzayAccessibilityService : AccessibilityService() {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR")
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2600L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3500L)
             }
             speechRecognizer?.startListening(intent)
         }
+    }
+
+    // === FUZZY TURKISH CONTACTS RESOLVER (Works on EVERY user's own phonebook!) ===
+    private fun foldTr(s: String): String = s.lowercase(Locale("tr", "TR"))
+        .replace("ı", "i").replace("ğ", "g").replace("ü", "u")
+        .replace("ş", "s").replace("ö", "o").replace("ç", "c")
+        .replace(Regex("[^a-z0-9]"), "")
+
+    private fun levenshtein(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        val prev = IntArray(b.length + 1) { it }
+        val curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
+            }
+            System.arraycopy(curr, 0, prev, 0, prev.size)
+        }
+        return prev[b.length]
+    }
+
+    private fun findContactPhone(queryName: String): Pair<String, String>? {
+        val rawDigits = queryName.replace(Regex("[^0-9+]"), "")
+        if (rawDigits.length >= 10) return Pair(queryName, rawDigits)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return null
+        }
+        val target = foldTr(queryName)
+        if (target.length < 2) return null
+
+        var bestName: String? = null
+        var bestPhone: String? = null
+        var bestScore = Int.MAX_VALUE
+
+        try {
+            val cursor = contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                ),
+                null, null, null
+            )
+            cursor?.use { c ->
+                val nameIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (c.moveToNext()) {
+                    val name = c.getString(nameIdx)?.trim().orEmpty()
+                    val num = c.getString(numIdx)?.trim().orEmpty()
+                    if (name.isEmpty() || num.isEmpty()) continue
+                    val folded = foldTr(name)
+                    if (folded == target) return Pair(name, num)
+                    val score = when {
+                        folded.startsWith(target) -> 1
+                        folded.contains(target) || target.contains(folded) -> 2
+                        else -> {
+                            val d = levenshtein(target, folded)
+                            val threshold = (target.length / 3).coerceAtLeast(2)
+                            if (d <= threshold) 10 + d else Int.MAX_VALUE
+                        }
+                    }
+                    if (score < bestScore) {
+                        bestScore = score
+                        bestName = name
+                        bestPhone = num
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        return if (bestName != null && bestPhone != null) Pair(bestName!!, bestPhone!!) else null
+    }
+
+    private fun normalizePhoneForWhatsApp(phone: String): String {
+        val digits = phone.replace(Regex("[^0-9]"), "")
+        return when {
+            digits.startsWith("90") && digits.length == 12 -> digits
+            digits.startsWith("0") && digits.length == 11 -> "9$digits"
+            digits.length == 10 && digits.startsWith("5") -> "90$digits"
+            else -> digits
+        }
+    }
+
+    // === DIRECT SUPER ACTIONS: WhatsApp, Call, YouTube/YTMusic/Spotify/Maps Search, Auto Scroll-and-Find ===
+    private fun executeWhatsAppSend(contactQuery: String, message: String, autoSend: Boolean): String {
+        val found = findContactPhone(contactQuery)
+        if (found != null) {
+            val (name, rawPhone) = found
+            val waPhone = normalizePhoneForWhatsApp(rawPhone)
+            val encMsg = URLEncoder.encode(message, "UTF-8")
+            val url = if (message.isNotBlank()) {
+                "https://api.whatsapp.com/send?phone=$waPhone&text=$encMsg"
+            } else {
+                "https://api.whatsapp.com/send?phone=$waPhone"
+            }
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                setPackage("com.whatsapp")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                startActivity(intent)
+            } catch (_: Exception) {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            setStatus("WhatsApp: $name açılıyor...", "#38BDF8")
+            if (message.isNotBlank() && autoSend) {
+                Thread.sleep(1500)
+                if (tapWhatsAppSendButton()) {
+                    return "WhatsApp'ta $name kişisine mesaj gönderildi!"
+                }
+                Thread.sleep(700)
+                if (tapWhatsAppSendButton()) {
+                    return "WhatsApp'ta $name kişisine mesaj gönderildi!"
+                }
+                return "$name sohbeti açıldı ve mesaj yazıldı; gönder butonuna basabilirsin."
+            }
+            return "WhatsApp'ta $name sohbeti açıldı."
+        }
+
+        // Fallback if contact is not in phonebook (e.g. a WhatsApp Group or no Contacts permission):
+        // Open WhatsApp, scroll-and-find OR search inside WhatsApp!
+        launchAppByName("whatsapp")
+        Thread.sleep(950)
+        if (scrollAndFindAndTap(contactQuery, "up", 4)) {
+            Thread.sleep(650)
+            if (message.isNotBlank()) {
+                performType(message, false)
+                Thread.sleep(300)
+                if (autoSend && tapWhatsAppSendButton()) {
+                    return "WhatsApp'ta $contactQuery sohbetine mesaj gönderildi!"
+                }
+            }
+            return "WhatsApp'ta $contactQuery sohbeti açıldı."
+        }
+        return "NOT_FOUND_IN_WA"
+    }
+
+    private fun tapWhatsAppSendButton(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        fun findSend(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+            if (node == null) return null
+            val id = node.viewIdResourceName?.lowercase().orEmpty()
+            val desc = node.contentDescription?.toString()?.lowercase(Locale("tr", "TR")).orEmpty()
+            if (id.endsWith(":id/send") || desc == "gönder" || desc == "send") {
+                return node
+            }
+            for (i in 0 until node.childCount) {
+                val f = findSend(node.getChild(i))
+                if (f != null) return f
+            }
+            return null
+        }
+        val btn = findSend(root) ?: return false
+        if (btn.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+        val r = Rect()
+        btn.getBoundsInScreen(r)
+        if (r.width() > 4 && r.height() > 4) {
+            performTap(r.centerX(), r.centerY())
+            return true
+        }
+        return false
+    }
+
+    private fun executeCallContact(contactQuery: String): String {
+        val found = findContactPhone(contactQuery) ?: return "NOT_FOUND"
+        val (name, phone) = found
+        val hasCall = ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+        val action = if (hasCall) Intent.ACTION_CALL else Intent.ACTION_DIAL
+        val intent = Intent(action, Uri.parse("tel:$phone")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(intent)
+        return if (hasCall) "$name aranıyor." else "$name arama ekranı açıldı."
+    }
+
+    private fun executeSearchInApp(app: String, query: String, play: Boolean): Boolean {
+        val a = app.lowercase(Locale("tr", "TR")).trim()
+        val q = fixSpeechTypos(query.trim())
+        if (q.isEmpty()) return launchAppByName(a)
+        val enc = URLEncoder.encode(q, "UTF-8")
+        return try {
+            when {
+                a.contains("ytmusic") || a.contains("youtube music") || a.contains("yt music") -> {
+                    val i = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                        setPackage("com.google.android.apps.youtube.music")
+                        putExtra(SearchManager.QUERY, q)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(i)
+                    true
+                }
+                a.contains("spotify") || a.contains("spoti") -> {
+                    val i = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                        setPackage("com.spotify.music")
+                        putExtra(SearchManager.QUERY, q)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(i)
+                    true
+                }
+                a.contains("youtube") || a == "yt" -> {
+                    val i = Intent(Intent.ACTION_SEARCH).apply {
+                        setPackage("com.google.android.youtube")
+                        putExtra(SearchManager.QUERY, q)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    try {
+                        startActivity(i)
+                    } catch (_: Exception) {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$enc")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                    true
+                }
+                a.contains("map") || a.contains("harita") -> {
+                    val i = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=$enc")).apply {
+                        setPackage("com.google.android.apps.maps")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(i)
+                    true
+                }
+                a.contains("play") -> {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=$enc")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    true
+                }
+                a.contains("chrome") || a.contains("google") -> {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$enc")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    true
+                }
+                else -> {
+                    launchAppByName(a)
+                }
+            }
+        } catch (_: Exception) {
+            launchAppByName(a)
+        }
+    }
+
+    private fun scrollAndFindAndTap(targetText: String, direction: String = "up", maxScrolls: Int = 5): Boolean {
+        val targetFolded = foldTr(targetText)
+        if (targetFolded.length < 2) return false
+
+        for (attempt in 0..maxScrolls) {
+            if (stopFlag.get()) return false
+            val root = rootInActiveWindow ?: return false
+            var matchedRect: Rect? = null
+
+            fun searchNode(node: AccessibilityNodeInfo?) {
+                if (node == null || matchedRect != null) return
+                if (node.packageName?.toString() == packageName) return
+                val t = foldTr(node.text?.toString().orEmpty())
+                val d = foldTr(node.contentDescription?.toString().orEmpty())
+                val hit = (t.isNotEmpty() && (t.contains(targetFolded) || targetFolded.contains(t) || levenshtein(t, targetFolded) <= 2)) ||
+                    (d.isNotEmpty() && (d.contains(targetFolded) || targetFolded.contains(d)))
+                if (hit) {
+                    val r = Rect()
+                    node.getBoundsInScreen(r)
+                    if (r.width() > 8 && r.height() > 8) {
+                        matchedRect = r
+                        return
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    searchNode(node.getChild(i))
+                }
+            }
+            searchNode(root)
+            if (matchedRect != null) {
+                performTap(matchedRect!!.centerX(), matchedRect!!.centerY())
+                return true
+            }
+            if (attempt < maxScrolls) {
+                performSwipe(direction)
+                Thread.sleep(520)
+            }
+        }
+        return false
     }
 
     private fun refreshInstalledAppsCache() {
@@ -763,7 +1050,6 @@ class OzayAccessibilityService : AccessibilityService() {
         if (q.isEmpty()) return false
         val pm = packageManager
 
-        // 1. Direct package name
         if (q.contains(".")) {
             pm.getLaunchIntentForPackage(q)?.let {
                 it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -771,8 +1057,6 @@ class OzayAccessibilityService : AccessibilityService() {
                 return true
             }
         }
-
-        // 2. Built-in fast Turkish aliases
         APP_ALIASES[q]?.forEach { pkg ->
             pm.getLaunchIntentForPackage(pkg)?.let {
                 it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -780,8 +1064,6 @@ class OzayAccessibilityService : AccessibilityService() {
                 return true
             }
         }
-
-        // 3. Installed launcher apps fuzzy match
         if (cachedApps.isEmpty()) refreshInstalledAppsCache()
         val exact = cachedApps.firstOrNull { it.first == q }
             ?: cachedApps.firstOrNull { it.first.contains(q) || q.contains(it.first) }
@@ -811,33 +1093,34 @@ class OzayAccessibilityService : AccessibilityService() {
         return when {
             g == "ana ekran" || g == "ana ekrana dön" || g == "ana sayfaya dön" -> {
                 performGlobalAction(GLOBAL_ACTION_HOME)
-                setStatus("Ana ekrana dönüldü", "#34D399")
+                setStatus("✓ Ana ekrana dönüldü", "#34D399")
                 speak("Ana ekrana döndüm.")
                 true
             }
             g == "geri" || g == "geri git" -> {
                 performGlobalAction(GLOBAL_ACTION_BACK)
-                setStatus("Geri gidildi", "#34D399")
+                setStatus("✓ Geri gidildi", "#34D399")
                 true
             }
             g == "bildirimleri aç" || g == "bildirimler" -> {
                 performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
-                setStatus("Bildirimler açıldı", "#34D399")
+                setStatus("✓ Bildirimler açıldı", "#34D399")
                 true
             }
             g == "son uygulamalar" -> {
                 performGlobalAction(GLOBAL_ACTION_RECENTS)
-                setStatus("Son uygulamalar", "#34D399")
+                setStatus("✓ Son uygulamalar", "#34D399")
                 true
             }
-            Regex("^(.+?)('?[ıiuü] )?(aç|uygulamasını aç)$").matches(g) && !g.contains(" ve ") && !g.contains("ara") && !g.contains("yaz") && !g.contains("çal") -> {
+            Regex("^(.+?)('?[ıiuü] )?(aç|uygulamasını aç)$").matches(g) &&
+                !g.contains(" ve ") && !g.contains("ara") && !g.contains("yaz") && !g.contains("çal") && !g.contains("gönder") -> {
                 val appName = g
                     .replace("uygulamasını aç", "")
                     .replace(Regex("'[ıiuü]\\s+aç$"), "")
                     .replace(Regex("\\s+aç$"), "")
                     .trim()
                 if (launchAppByName(appName)) {
-                    setStatus("$appName açıldı ✓", "#34D399")
+                    setStatus("✓ $appName açıldı", "#34D399")
                     speak("$appName açıldı.")
                     true
                 } else false
@@ -861,6 +1144,7 @@ class OzayAccessibilityService : AccessibilityService() {
             if (node.packageName?.toString() == packageName && pkg != packageName) return
             val txt = node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val resId = node.viewIdResourceName?.substringAfterLast("/")?.take(22).orEmpty()
             val clickable = node.isClickable || node.isEditable || node.isCheckable
             if (txt.isNotEmpty() || desc.isNotEmpty() || clickable) {
                 val r = Rect()
@@ -869,17 +1153,17 @@ class OzayAccessibilityService : AccessibilityService() {
                     val cx = r.centerX().coerceIn(1, sw - 1)
                     val cy = r.centerY().coerceIn(1, sh - 1)
                     val label = if (txt.isNotEmpty()) txt else desc
-                    if (label.isNotEmpty() || node.isEditable) {
-                        val key = "${cx / 18}_${cy / 18}_${label.take(18)}"
+                    if (label.isNotEmpty() || node.isEditable || resId.isNotEmpty()) {
+                        val key = "${cx / 18}_${cy / 18}_${label.take(16)}_${resId.take(12)}"
                         if (seen.add(key)) {
                             out.append("[").append(cx).append(",").append(cy)
                             val flags = mutableListOf<String>()
                             if (node.isEditable) flags.add("edit")
                             if (node.isClickable) flags.add("click")
                             if (node.isScrollable) flags.add("scroll")
-                            if (node.isChecked) flags.add("checked")
+                            if (resId.isNotEmpty()) flags.add("id=$resId")
                             if (flags.isNotEmpty()) out.append("|").append(flags.joinToString(","))
-                            out.append("] ").append(label.replace("\n", " ").take(48)).append(" ; ")
+                            out.append("] ").append(label.replace("\n", " ").take(45)).append(" ; ")
                             count++
                         }
                     }
@@ -1002,9 +1286,8 @@ class OzayAccessibilityService : AccessibilityService() {
             var forceVisionNext = false
             var lastUiSig = ""
             try {
-                val cleanGoal = resolveSelfCorrection(goal)
+                val cleanGoal = fixSpeechTypos(resolveSelfCorrection(goal))
                 if (cleanGoal != goal) setStatus("⚡ $cleanGoal", "#38BDF8")
-                // 0ms Ultra-fast local shortcut for simple commands
                 if (tryInstantLocalCommand(cleanGoal)) return@execute
 
                 val dm = resources.displayMetrics
@@ -1035,16 +1318,47 @@ class OzayAccessibilityService : AccessibilityService() {
                     if (act.speak.isNotBlank()) setStatus("✦ ${act.speak}", "#38BDF8")
 
                     when (act.action) {
+                        "whatsapp_send" -> {
+                            val res = executeWhatsAppSend(act.contact.ifBlank { act.query }, act.text, act.autoSend)
+                            if (res != "NOT_FOUND_IN_WA") {
+                                setStatus("✓ $res", "#34D399")
+                                speak(res)
+                                break
+                            }
+                            history.add("Adım $step: whatsapp_send(${act.contact}) listede bulunamadı, arama çubuğuyla ara")
+                            Thread.sleep(450)
+                        }
+                        "call_contact" -> {
+                            val res = executeCallContact(act.contact.ifBlank { act.query })
+                            if (res != "NOT_FOUND") {
+                                setStatus("✓ $res", "#34D399")
+                                speak(res)
+                                break
+                            }
+                            launchAppByName("telefon")
+                            history.add("Adım $step: rehberde bulunamadı, Telefon uygulaması açıldı")
+                            Thread.sleep(700)
+                        }
+                        "search_in_app" -> {
+                            val ok = executeSearchInApp(act.app, act.query.ifBlank { act.text }, act.play)
+                            history.add("Adım $step: search_in_app(${act.app}, '${act.query}')=${if (ok) "ok" else "hata"}")
+                            Thread.sleep(1100)
+                        }
+                        "scroll_and_find" -> {
+                            val target = act.text.ifBlank { act.query }.ifBlank { act.contact }
+                            val ok = scrollAndFindAndTap(target, act.direction, 5)
+                            history.add("Adım $step: scroll_and_find('$target')=${if (ok) "bulundu ve tıklandı" else "bulunamadı"}")
+                            Thread.sleep(450)
+                        }
                         "open_app" -> {
                             val ok = launchAppByName(act.app)
                             history.add("Adım $step: open_app(${act.app})=${if (ok) "ok" else "bulunamadı"}")
-                            Thread.sleep(if (ok) 850 else 250)
+                            Thread.sleep(if (ok) 800 else 250)
                         }
                         "open_url" -> {
                             try {
                                 val u = if (act.url.startsWith("http")) act.url else "https://${act.url}"
-                                val i = Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                startActivity(i)
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                                 history.add("Adım $step: open_url($u)")
                                 Thread.sleep(850)
                             } catch (_: Exception) {

@@ -15,9 +15,13 @@ data class AgentAction(
     val y: Int = 960,
     val text: String = "",
     val app: String = "",
+    val contact: String = "",
+    val query: String = "",
     val url: String = "",
     val direction: String = "up",
     val submit: Boolean = false,
+    val play: Boolean = false,
+    val autoSend: Boolean = true,
     val needVision: Boolean = false,
     val speak: String = ""
 )
@@ -28,20 +32,20 @@ object GeminiAgentClient {
     private val LEGACY_MODEL_REGEX = Regex("^gemini-(1\\.5|2\\.0|2\\.5)-", RegexOption.IGNORE_CASE)
 
     private const val SYSTEM_PROMPT =
-        "Sen Özay Skydive v2 Android Ekran Ajanısın. Kullanıcının sesli veya yazılı komutunu en az adımda, en hızlı ve kesin biçimde uygularsın. " +
-        "Sana ekran çözünürlüğü, aktif uygulama paketi, ekrandaki etkileşimli öğelerin [x,y|özellikler] listesi ve gerekirse ekran görüntüsü verilir. " +
+        "Sen Özay Skydive v3 Tam Erişimli Android Süper Ajanısın. Kullanıcının telefonundaki tüm uygulamalara, rehberine, YouTube/YT Music/Spotify/WhatsApp/Instagram/TikTok/Haritalar aramalarına tam hakimsin. " +
         "SADECE geçerli bir JSON nesnesi döndür. Şema: " +
-        "{\"action\":\"open_app\"|\"open_url\"|\"tap\"|\"tap_and_type\"|\"type\"|\"long_press\"|\"swipe\"|\"press_enter\"|\"back\"|\"home\"|\"recents\"|\"notifications\"|\"wait\"|\"need_vision\"|\"done\"," +
-        "\"x\":540,\"y\":960,\"text\":\"\",\"app\":\"\",\"url\":\"\",\"direction\":\"up\"|\"down\"|\"left\"|\"right\",\"submit\":false,\"speak\":\"Çok kısa Türkçe bilgi\"}. " +
-        "Kritik kurallar: " +
-        "1) Kullanıcı bir uygulama açmak istiyorsa ana ekranda ikon arama; DOĞRUDAN action='open_app' ve app='whatsapp'|'instagram'|'youtube'|'spotify'|'chrome'|'ayarlar'|'haritalar'|'kamera'|'galeri' vb. kullan. " +
-        "2) Arama çubuğuna veya mesaj kutusuna tıklayıp yazacaksan iki adım harcama; TEK adımda action='tap_and_type', x, y, text ve göndermek/aramak gerekiyorsa submit=true kullan. " +
-        "3) Koordinatlar piksel cinsindendir; UI listesindeki tam [x,y] merkezlerini kullan. " +
-        "4) Listede aradığın öğe yoksa aşağı kaydırmak için swipe(direction='up') kullan; ekrandaki öğeler yetersizse veya görsel karar gerekiyorsa action='need_vision' döndür. " +
-        "5) Aynı koordinata üst üste basıp sonuç alamadıysan farklı bir öğe veya yol dene. " +
-        "6) Banka, şifre, ödeme veya kalıcı silme ekranında işlem yapma, action='done' ile kullanıcıya bırak. " +
-        "7) Kullanıcı konuşurken kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim, değil) önceki kısmı yok say ve SADECE son söylediği düzeltilmiş komutu uygula. " +
-        "8) Görev tamamlandığında hemen action='done' döndür ve speak alanına 3-7 kelimelik net Türkçe sonuç yaz."
+        "{\"action\":\"whatsapp_send\"|\"call_contact\"|\"search_in_app\"|\"scroll_and_find\"|\"open_app\"|\"open_url\"|\"tap\"|\"tap_and_type\"|\"type\"|\"long_press\"|\"swipe\"|\"press_enter\"|\"back\"|\"home\"|\"recents\"|\"notifications\"|\"wait\"|\"need_vision\"|\"done\"," +
+        "\"x\":540,\"y\":960,\"text\":\"\",\"app\":\"\",\"contact\":\"\",\"query\":\"\",\"url\":\"\",\"direction\":\"up\"|\"down\"|\"left\"|\"right\",\"submit\":false,\"play\":false,\"auto_send\":true,\"speak\":\"Kısa Türkçe bilgi\"}. " +
+        "SÜPER KISAYOLLAR (bunları HER ZAMAN manuel tıklamaya tercih et!): " +
+        "1) WhatsApp mesajı veya sohbeti: action='whatsapp_send', contact='kişi veya grup adı', text='mesaj (yoksa boş)', auto_send=true. Sistem kişinin numarasını telefon rehberinden anında bulup sohbeti açar ve gönderir; rehberde yoksa WhatsApp içinde arayıp açar! " +
+        "2) Telefon araması: action='call_contact', contact='kişi adı veya numara'. " +
+        "3) YouTube, YT Music, Spotify, Instagram, TikTok, Haritalar, Chrome, Play Store araması veya kanal/şarkı açma: action='search_in_app', app='youtube'|'ytmusic'|'spotify'|'instagram'|'tiktok'|'maps'|'chrome'|'playstore', query='aranacak kanal/şarkı/video/yer', play=true/false. Örneğin Elraenn kanalı veya videosu için DOĞRUDAN search_in_app(app='youtube', query='Elraenn') kullan! " +
+        "4) Bir uygulama açmak için: action='open_app', app='uygulama adı'. " +
+        "5) Ekranda görünmeyen bir sohbeti, kişiyi veya butonu kaydırarak bulup tıklamak için: action='scroll_and_find', text='aranan metin', direction='up'. " +
+        "6) Arama/mesaj kutusuna tıklayıp yazmak için TEK adımda action='tap_and_type', x, y, text, submit=true kullan. " +
+        "7) Koordinatlar piksel cinsindendir; UI listesindeki tam [x,y] merkezlerini kullan. Öğeler yetersizse action='need_vision' iste. " +
+        "8) Kullanıcı konuşurken kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim) önceki kısmı yok say ve SADECE son düzeltilmiş komutu uygula. " +
+        "9) Banka, şifre, ödeme veya kalıcı silme ekranında işlem yapma, action='done' döndür. Görev bitince hemen action='done' ve kısa speak yaz."
 
     fun sanitizeModel(raw: String?): String {
         val m = raw?.trim().orEmpty()
@@ -107,7 +111,7 @@ object GeminiAgentClient {
         screenshotBase64: String?
     ): AgentAction {
         val key = getApiKey(ctx)
-        require(key.isNotEmpty()) { "API anahtarı bulunamadı. Özay hesabına giriş yap." }
+        require(key.isNotEmpty()) { "API anahtarı bulunamadı. Özay sohbetine giriş yap." }
         val model = getModel(ctx)
         val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
 
@@ -141,7 +145,7 @@ object GeminiAgentClient {
                 "generationConfig",
                 JSONObject()
                     .put("temperature", 0.15)
-                    .put("maxOutputTokens", 240)
+                    .put("maxOutputTokens", 260)
                     .put("responseMimeType", "application/json")
             )
 
@@ -187,9 +191,13 @@ object GeminiAgentClient {
             y = obj.optInt("y", 960),
             text = obj.optString("text", ""),
             app = obj.optString("app", ""),
+            contact = obj.optString("contact", ""),
+            query = obj.optString("query", ""),
             url = obj.optString("url", ""),
             direction = obj.optString("direction", "up"),
             submit = obj.optBoolean("submit", false),
+            play = obj.optBoolean("play", false),
+            autoSend = obj.optBoolean("auto_send", true),
             needVision = actName == "need_vision" || obj.optBoolean("need_vision", false),
             speak = obj.optString("speak", "")
         )

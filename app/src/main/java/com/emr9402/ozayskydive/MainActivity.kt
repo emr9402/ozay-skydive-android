@@ -9,6 +9,8 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.View
@@ -29,10 +31,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var rootContainer: View
     private lateinit var webView: WebView
     private lateinit var skydivePanel: View
     private lateinit var etKey: EditText
@@ -47,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var badgeTts: TextView
     private lateinit var tvVisionSub: TextView
 
+    private val syncHandler = Handler(Looper.getMainLooper())
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
     private val fileChooserLauncher = registerForActivityResult(
@@ -79,10 +85,10 @@ class MainActivity : AppCompatActivity() {
     private fun makeGlassChip(): GradientDrawable =
         GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.parseColor("#DD141B2D"), Color.parseColor("#DD1B1834"))
+            intArrayOf(Color.parseColor("#E6141B2D"), Color.parseColor("#E61E1938"))
         ).apply {
             cornerRadius = dp(999).toFloat()
-            setStroke(dp(1), Color.parseColor("#668AD8FF"))
+            setStroke(dp(1), Color.parseColor("#888AD8FF"))
         }
 
     private fun applyModernTheme() {
@@ -111,6 +117,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        rootContainer = findViewById(R.id.rootContainer)
         webView = findViewById(R.id.webView)
         skydivePanel = findViewById(R.id.skydivePanel)
         etKey = findViewById(R.id.etKey)
@@ -125,9 +132,17 @@ class MainActivity : AppCompatActivity() {
         badgeTts = findViewById(R.id.badgeTts)
         tvVisionSub = findViewById(R.id.tvVisionSub)
 
+        // Android 15 edge-to-edge fix: keep WebView & top dock cleanly below status bar and above nav bar!
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+
         applyModernTheme()
         setupWebView()
         setupSkydivePanel()
+        schedulePeriodicKeySync()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -140,6 +155,17 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    private fun schedulePeriodicKeySync() {
+        syncHandler.postDelayed(object : Runnable {
+            override fun run() {
+                syncKeyFromWebView()
+                if (GeminiAgentClient.getApiKey(this@MainActivity).isEmpty()) {
+                    syncHandler.postDelayed(this, 3000)
+                }
+            }
+        }, 2500)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -258,6 +284,7 @@ class MainActivity : AppCompatActivity() {
                 cmd.isEmpty() -> Toast.makeText(this, "Önce bir komut yaz.", Toast.LENGTH_SHORT).show()
                 svc == null -> Toast.makeText(this, "Önce 3. adımdan Erişilebilirlik iznini aç.", Toast.LENGTH_LONG).show()
                 else -> {
+                    syncKeyFromWebView()
                     etQuickCmd.text.clear()
                     skydivePanel.visibility = View.GONE
                     svc.runExternalGoal(cmd)
@@ -274,7 +301,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<View>(R.id.btnPermMic).setOnClickListener {
-            val perms = mutableListOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+            val perms = mutableListOf(
+                Manifest.permission.RECORD_AUDIO,
+                Manifest.permission.CAMERA,
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.CALL_PHONE
+            )
             if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
             ActivityCompat.requestPermissions(this, perms.toTypedArray(), 101)
         }
@@ -307,6 +339,7 @@ class MainActivity : AppCompatActivity() {
             } else if (!Settings.canDrawOverlays(this)) {
                 Toast.makeText(this, "Önce 2. adımdan Üstte Gösterme iznini aç.", Toast.LENGTH_LONG).show()
             } else {
+                syncKeyFromWebView()
                 svc.toggleOverlay()
                 skydivePanel.visibility = View.GONE
             }
@@ -319,6 +352,16 @@ class MainActivity : AppCompatActivity() {
         refreshStatus()
     }
 
+    override fun onPause() {
+        super.onPause()
+        syncKeyFromWebView()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        syncHandler.removeCallbacksAndMessages(null)
+    }
+
     private fun setBadge(view: TextView, ok: Boolean, okText: String, warnText: String) {
         view.text = if (ok) okText else warnText
         view.background = if (ok) makeBox("#2610B981", "#6610B981", 999) else makeBox("#26F59E0B", "#66F59E0B", 999)
@@ -328,16 +371,17 @@ class MainActivity : AppCompatActivity() {
     private fun refreshStatus() {
         val hasKey = GeminiAgentClient.getApiKey(this).isNotEmpty()
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasContacts = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
         val hasOverlay = Settings.canDrawOverlays(this)
         val hasAcc = OzayAccessibilityService.instance != null
-        val ready = hasKey && hasMic && hasOverlay && hasAcc
+        val ready = hasKey && hasMic && hasContacts && hasOverlay && hasAcc
 
         chipDot.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(Color.parseColor(if (ready) "#34D399" else "#FBBF24"))
         }
         setBadge(badgeKey, hasKey, "Hazır ✓", "Giriş Yap")
-        setBadge(badgeMic, hasMic, "Açık ✓", "İzin Ver")
+        setBadge(badgeMic, hasMic && hasContacts, "Tümü Açık ✓", if (hasMic) "Rehber Eksik" else "İzin Ver")
         setBadge(badgeOverlay, hasOverlay, "Açık ✓", "Aç")
         setBadge(badgeAcc, hasAcc, "Aktif ✓", "Aç")
 
