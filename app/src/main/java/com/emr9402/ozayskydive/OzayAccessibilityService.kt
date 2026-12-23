@@ -255,8 +255,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         out.append("[x=$cx,y=$cy")
                         if (node.isEditable) out.append(",editable")
                         if (node.isClickable) out.append(",click")
-                        out.append("] ").append(label.take(45)).append('
-')
+                        out.append("] ").appendLine(label.take(45))
                         count++
                     }
                 }
