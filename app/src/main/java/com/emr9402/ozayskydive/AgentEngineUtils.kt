@@ -502,6 +502,8 @@ object AgentActionParser {
 }
 
 object AgentRetryExecutor {
+    val DEFAULT_TRANSIENT_RETRY_DELAYS_MS: List<Long> = listOf(2000L, 4000L, 6000L)
+
     fun sleepInterruptibly(delayMs: Long, sleepFn: (Long) -> Unit, shouldAbort: () -> Boolean) {
         var remaining = delayMs.coerceAtLeast(0L)
         while (remaining > 0L) {
@@ -514,15 +516,22 @@ object AgentRetryExecutor {
     }
 
     fun execute(
-        maxTransientRetries: Int = 2,
+        maxTransientRetries: Int = 3,
         maxJsonRetries: Int = 1,
-        retryDelayMs: Long = 2000L,
+        retryDelayMs: Long? = null,
+        retryDelaysMs: List<Long> = DEFAULT_TRANSIENT_RETRY_DELAYS_MS,
         sleepFn: (Long) -> Unit = { Thread.sleep(it) },
         shouldAbort: () -> Boolean = { false },
         onRetryStatus: ((String) -> Unit)? = null,
         callModel: (jsonCorrectionHint: String?) -> String,
         parseAction: (String) -> AgentAction = { AgentActionParser.parseStrict(it) }
     ): AgentAction {
+        fun delayForAttempt(attemptIndex: Int): Long {
+            if (retryDelayMs != null) return retryDelayMs.coerceAtLeast(0L)
+            if (retryDelaysMs.isEmpty()) return 2000L
+            return retryDelaysMs.getOrElse(attemptIndex) { retryDelaysMs.last() }.coerceAtLeast(0L)
+        }
+
         for (jsonAttempt in 0..maxJsonRetries) {
             if (shouldAbort()) throw AgentAbortedException()
             val hint = if (jsonAttempt == 0) {
@@ -539,23 +548,30 @@ object AgentRetryExecutor {
                     break
                 } catch (e: HttpRetryableException) {
                     if (shouldAbort()) throw AgentAbortedException()
-                    val isQuota = e.statusCode == 429
-                    val isTransient = isQuota || e.statusCode in 500..599
+                    val code = e.statusCode
+                    val isQuota = code == 429
+                    val isTransient = isQuota || code in 500..599
                     if (isTransient && transientAttempt < maxTransientRetries) {
-                        val msg = if (isQuota) {
-                            "⏳ API yoğun (429), 2 sn bekleniyor (${transientAttempt + 1}/$maxTransientRetries)..."
-                        } else {
-                            "⏳ Sunucu geçici hata (${e.statusCode}), tekrar deneniyor (${transientAttempt + 1}/$maxTransientRetries)..."
+                        val stepText = "(${transientAttempt + 1}/$maxTransientRetries)"
+                        val msg = when {
+                            code == 503 -> "Sunucu yoğun (503), tekrar deneniyor $stepText..."
+                            isQuota -> "API yoğun (429), tekrar deneniyor $stepText..."
+                            else -> "Sunucu yoğun ($code), tekrar deneniyor $stepText..."
                         }
                         onRetryStatus?.invoke(msg)
-                        sleepInterruptibly(retryDelayMs, sleepFn, shouldAbort)
+                        sleepInterruptibly(delayForAttempt(transientAttempt), sleepFn, shouldAbort)
                     } else if (isQuota) {
                         throw QuotaExceededException(
                             "Gemini API kotası doldu (429). Biraz bekleyip tekrar dene veya ayarlardan yeni anahtar gir."
                         )
+                    } else if (code == 503) {
+                        throw AgentFriendlyException(
+                            "Gemini sunucusu geçici olarak yoğun (503), birazdan tekrar dene",
+                            e
+                        )
                     } else {
                         throw AgentFriendlyException(
-                            "Sunucu şu an yanıt veremedi (HTTP ${e.statusCode}). Lütfen tekrar dene.",
+                            "Gemini sunucusu geçici olarak yoğun ($code), birazdan tekrar dene",
                             e
                         )
                     }
@@ -563,12 +579,25 @@ object AgentRetryExecutor {
                     if (shouldAbort()) throw AgentAbortedException()
                     if (transientAttempt < maxTransientRetries) {
                         onRetryStatus?.invoke(
-                            "⏳ Bağlantı zaman aşımı, tekrar deneniyor (${transientAttempt + 1}/$maxTransientRetries)..."
+                            "Bağlantı zaman aşımı, tekrar deneniyor (${transientAttempt + 1}/$maxTransientRetries)..."
                         )
-                        sleepInterruptibly(retryDelayMs, sleepFn, shouldAbort)
+                        sleepInterruptibly(delayForAttempt(transientAttempt), sleepFn, shouldAbort)
                     } else {
                         throw AgentFriendlyException(
                             "Bağlantı zaman aşımına uğradı. İnternetini kontrol edip tekrar dene.",
+                            e
+                        )
+                    }
+                } catch (e: IOException) {
+                    if (shouldAbort()) throw AgentAbortedException()
+                    if (transientAttempt < maxTransientRetries) {
+                        onRetryStatus?.invoke(
+                            "Ağ hatası, tekrar deneniyor (${transientAttempt + 1}/$maxTransientRetries)..."
+                        )
+                        sleepInterruptibly(delayForAttempt(transientAttempt), sleepFn, shouldAbort)
+                    } else {
+                        throw AgentFriendlyException(
+                            "İnternet bağlantısında sorun oluştu. Bağlantını kontrol edip tekrar dene.",
                             e
                         )
                     }
@@ -583,7 +612,7 @@ object AgentRetryExecutor {
             } catch (e: JSONException) {
                 if (shouldAbort()) throw AgentAbortedException()
                 if (jsonAttempt < maxJsonRetries) {
-                    onRetryStatus?.invoke("⏳ Yanıt biçimi düzeltiliyor...")
+                    onRetryStatus?.invoke("Yanıt biçimi düzeltiliyor...")
                 } else {
                     throw AgentFriendlyException(
                         "Yapay zeka geçerli yanıt üretemedi. Lütfen tekrar dene.",
@@ -1112,3 +1141,330 @@ object TextInputHelper {
     }
 }
 
+data class NavDecision(
+    val allowed: Boolean,
+    val warningForPrompt: String? = null,
+    val logNote: String? = null
+)
+
+class AppNavigationGuard {
+    companion object {
+        private val KNOWN_PACKAGE_LABELS: Map<String, String> = mapOf(
+            "com.whatsapp" to "WhatsApp",
+            "com.whatsapp.w4b" to "WhatsApp Business",
+            "com.instagram.android" to "Instagram",
+            "com.google.android.youtube" to "YouTube",
+            "com.google.android.apps.youtube.music" to "YouTube Music",
+            "com.spotify.music" to "Spotify",
+            "com.zhiliaoapp.musically" to "TikTok",
+            "com.ss.android.ugc.trill" to "TikTok",
+            "com.android.chrome" to "Chrome",
+            "com.sec.android.app.sbrowser" to "Samsung Internet",
+            "com.android.settings" to "Ayarlar",
+            "com.google.android.apps.maps" to "Google Haritalar",
+            "com.google.android.gm" to "Gmail",
+            "com.google.android.googlequicksearchbox" to "Google",
+            "org.telegram.messenger" to "Telegram",
+            "com.discord" to "Discord",
+            "com.twitter.android" to "X",
+            "com.android.vending" to "Play Store",
+            "com.google.android.apps.messaging" to "Mesajlar",
+            "com.samsung.android.messaging" to "Mesajlar",
+            "com.samsung.android.dialer" to "Telefon",
+            "com.google.android.dialer" to "Telefon",
+            "com.android.dialer" to "Telefon",
+            "com.samsung.android.app.contacts" to "Rehber",
+            "com.google.android.contacts" to "Rehber",
+            "com.sec.android.gallery3d" to "Galeri",
+            "com.google.android.apps.photos" to "Fotoğraflar",
+            "com.sec.android.app.myfiles" to "Dosyalarım",
+            "com.google.android.apps.nbu.files" to "Files",
+            "com.sec.android.app.notes" to "Samsung Notes",
+            "com.google.android.keep" to "Google Keep",
+            "com.emr9402.ozayskydive" to "Özay Skydive"
+        )
+
+        private val LAUNCHER_PACKAGE_HINTS = listOf(
+            "launcher",
+            "miui.home",
+            "trebuchet",
+            "quickstep",
+            "hilauncher",
+            "nova",
+            "lawnchair",
+            "oneplus.launcher",
+            "oppo.launcher",
+            "huawei.android.launcher",
+            "sec.android.app.launcher",
+            "nexuslauncher"
+        )
+
+        private val SEARCH_RES_ID_HINTS = listOf(
+            "search", "menuitem_search", "action_search", "search_bar",
+            "search_src_text", "search_input", "search_box", "search_button"
+        )
+
+        private val SEARCH_LABEL_HINTS = listOf(
+            "ara", "arama", "search", "meta ai"
+        )
+
+        private val SAME_SCREEN_PHRASES = listOf(
+            "bu ekrandaki", "bu ekranda", "buradaki", "ekrandaki",
+            "su anki ekranda", "mevcut ekrandaki", "bunu sil", "sunu sil",
+            "buna bas", "suna bas", "buna tikla", "suna tikla",
+            "bu mesaji", "bu sohbeti", "bu fotografi", "bu videoyu", "bu ogeyi"
+        )
+
+        private val MULTI_APP_OR_EXIT_CUES = listOf(
+            "sonra", "ardindan", "geri git", "geri don", "geri bas",
+            "ana ekran", "ana sayfaya", "uygulamadan cik", "kapatip", "baska uygulama"
+        )
+
+        private val EXPLICIT_BACK_OR_EXIT_PHRASES = listOf(
+            "geri git", "geri don", "geri bas", "bir geri", "onceki ekrana",
+            "ana ekran", "ana sayfaya don", "ana sayfaya git",
+            "uygulamadan cik", "uygulamayi kapat", "cikis yap"
+        )
+
+        fun isLauncherPackage(pkg: String, defaultLauncherPkg: String? = null): Boolean {
+            val lower = pkg.trim().lowercase(Locale.ROOT)
+            if (lower.isEmpty() || lower == "bilinmiyor") return false
+            if (!defaultLauncherPkg.isNullOrBlank() && lower == defaultLauncherPkg.trim().lowercase(Locale.ROOT)) {
+                return true
+            }
+            return LAUNCHER_PACKAGE_HINTS.any { lower.contains(it) }
+        }
+
+        fun knownAppNameForPackage(pkg: String, defaultLauncherPkg: String? = null): String {
+            val lower = pkg.trim().lowercase(Locale.ROOT)
+            if (lower.isEmpty() || lower == "bilinmiyor") return "Bilinmiyor"
+            KNOWN_PACKAGE_LABELS[lower]?.let { return it }
+            if (isLauncherPackage(lower, defaultLauncherPkg)) return "Ana Ekran"
+            val tail = lower.substringAfterLast('.').ifBlank { lower }
+            return tail.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
+        }
+
+        fun formatActiveAppHeader(appName: String, activePkg: String): String {
+            val pkg = activePkg.trim().ifEmpty { "bilinmiyor" }
+            val name = appName.trim().ifEmpty { knownAppNameForPackage(pkg) }
+            return "Şu anki uygulama: $name ($pkg)"
+        }
+
+        fun hasInAppSearchNode(nodes: List<SomNode>): Boolean {
+            return nodes.any { node ->
+                val res = node.resId.lowercase(Locale.ROOT)
+                val lbl = TurkishText.foldTrWords(node.label)
+                SEARCH_RES_ID_HINTS.any { res.contains(it) } ||
+                    lbl == "ara" ||
+                    lbl == "arama" ||
+                    lbl == "search" ||
+                    SEARCH_LABEL_HINTS.any { lbl.startsWith("$it ") || lbl.contains(" $it") }
+            }
+        }
+
+        fun isSameScreenGoal(goal: String): Boolean {
+            val folded = TurkishText.foldTrWords(goal)
+            if (folded.isEmpty()) return false
+            if (MULTI_APP_OR_EXIT_CUES.any { folded.contains(it) }) return false
+            return SAME_SCREEN_PHRASES.any { folded.contains(it) }
+        }
+
+        fun goalExplicitlyWantsBackOrExit(goal: String): Boolean {
+            val folded = TurkishText.foldTrWords(goal)
+            if (folded.isEmpty()) return false
+            return EXPLICIT_BACK_OR_EXIT_PHRASES.any { folded.contains(it) }
+        }
+
+        private fun matchesActiveAppName(requestedApp: String, activeAppName: String): Boolean {
+            val req = TurkishText.foldTrWords(requestedApp)
+            val act = TurkishText.foldTrWords(activeAppName)
+            if (req.isEmpty() || act.isEmpty()) return false
+            return req == act || (req.length >= 4 && (act.contains(req) || req.contains(act)))
+        }
+    }
+
+    private var currentPkg: String = ""
+    private var currentUiHash: String = ""
+    private var lastExecutedAction: String = ""
+    private var lastBackFromPkg: String = ""
+    private var lastBackFromUiHash: String = ""
+    private var consecutiveBackInSamePkg: Int = 0
+    private var uiChangedSinceLastBack: Boolean = true
+    private var navigatedDeeperSinceReentry: Boolean = false
+    private val backCausedLauncherExitPkgs = HashSet<String>()
+    private var lastExitedPkgToLauncher: String? = null
+    private val openAppCountByKey = HashMap<String, Int>()
+
+    fun observeScreen(activePkg: String, uiHash: String, defaultLauncherPkg: String? = null) {
+        val pkg = activePkg.trim().lowercase(Locale.ROOT)
+        val launcherNow = isLauncherPackage(pkg, defaultLauncherPkg)
+
+        if (lastExecutedAction == "back" && lastBackFromPkg.isNotEmpty()) {
+            if (launcherNow && !isLauncherPackage(lastBackFromPkg, defaultLauncherPkg)) {
+                backCausedLauncherExitPkgs.add(lastBackFromPkg)
+                lastExitedPkgToLauncher = lastBackFromPkg
+                consecutiveBackInSamePkg = 0
+            } else if (pkg == lastBackFromPkg) {
+                uiChangedSinceLastBack = (uiHash != lastBackFromUiHash)
+            } else if (pkg.isNotEmpty() && pkg != lastBackFromPkg) {
+                consecutiveBackInSamePkg = 0
+                uiChangedSinceLastBack = true
+            }
+        } else if (pkg.isNotEmpty() && pkg != currentPkg && !launcherNow) {
+            consecutiveBackInSamePkg = 0
+            uiChangedSinceLastBack = true
+        }
+
+        currentPkg = pkg
+        currentUiHash = uiHash
+    }
+
+    fun evaluateBack(
+        goal: String,
+        activePkg: String,
+        activeAppName: String,
+        hasInAppSearch: Boolean,
+        defaultLauncherPkg: String? = null
+    ): NavDecision {
+        if (goalExplicitlyWantsBackOrExit(goal)) {
+            return NavDecision(allowed = true)
+        }
+        val pkg = activePkg.trim().lowercase(Locale.ROOT)
+        val appDisplay = activeAppName.ifBlank { knownAppNameForPackage(pkg, defaultLauncherPkg) }
+
+        if (isLauncherPackage(pkg, defaultLauncherPkg)) {
+            return NavDecision(
+                allowed = false,
+                warningForPrompt = "UYARI: Zaten Ana Ekran'dasın, back tuşu işe yaramaz. Hedef uygulamayı open_app ile aç.",
+                logNote = "ana ekranda gereksiz back engellendi"
+            )
+        }
+
+        if (isSameScreenGoal(goal)) {
+            return NavDecision(
+                allowed = false,
+                warningForPrompt = "UYARI: Kullanıcı bu ekrandaki öğe üzerinde işlem istedi. ASLA back veya open_app kullanma; doğrudan mevcut ekrandaki öğeye tap_id, long_press_id veya tap_xy uygula!",
+                logNote = "aynı ekran görevinde back engellendi"
+            )
+        }
+
+        if (pkg.isNotEmpty() && pkg in backCausedLauncherExitPkgs && !navigatedDeeperSinceReentry) {
+            return NavDecision(
+                allowed = false,
+                warningForPrompt = "UYARI: Az önce back tuşu $appDisplay ($pkg) uygulamasından çıkıp ana ekrana düşürdü! Çık-gir döngüsünü önlemek için tekrar back engellendi. Aradığın kişi, sohbet veya içerik ekranda yoksa uygulamadaki arama çubuğuna / büyüteç ikonuna tap_and_type ile aranan ifadeyi yaz.",
+                logNote = "$pkg çık-gir back engellendi"
+            )
+        }
+
+        if (consecutiveBackInSamePkg >= 1 && (hasInAppSearch || !uiChangedSinceLastBack)) {
+            return NavDecision(
+                allowed = false,
+                warningForPrompt = "UYARI: $appDisplay ($pkg) içinde üst üste back basmak uygulamadan çıkıp ana ekrana düşürür; bu nedenle back engellendi! Aradığın öğe ekranda yoksa uygulamadaki arama çubuğuna / büyüteç ikonuna tap_and_type ile aranan ifadeyi yaz, çıkan sonucu tıkla.",
+                logNote = "$pkg üst üste back engellendi (arama/sabit ekran)"
+            )
+        }
+
+        if (consecutiveBackInSamePkg >= 2) {
+            return NavDecision(
+                allowed = false,
+                warningForPrompt = "UYARI: $appDisplay ($pkg) içinde art arda 2 kez back basıldı; uygulamadan çıkıp ana ekrana düşmemek için daha fazla back engellendi. Uygulama içi arama çubuğuna / büyüteç ikonuna tap_and_type kullan veya ekrandaki menülerden ilerle.",
+                logNote = "$pkg art arda 3. back engellendi"
+            )
+        }
+
+        return NavDecision(allowed = true)
+    }
+
+    fun evaluateOpenApp(
+        goal: String,
+        requestedApp: String,
+        resolvedTargetPkg: String?,
+        activePkg: String,
+        activeAppName: String,
+        defaultLauncherPkg: String? = null
+    ): NavDecision {
+        val curPkg = activePkg.trim().lowercase(Locale.ROOT)
+        val targetPkg = resolvedTargetPkg?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val targetKey = targetPkg.ifEmpty { TurkishText.foldTrWords(requestedApp) }
+        val appDisplay = activeAppName.ifBlank { knownAppNameForPackage(curPkg, defaultLauncherPkg) }
+
+        val alreadyInTarget = (targetPkg.isNotEmpty() && targetPkg == curPkg) ||
+            (targetPkg.isEmpty() && matchesActiveAppName(requestedApp, appDisplay))
+        if (alreadyInTarget) {
+            return NavDecision(
+                allowed = false,
+                warningForPrompt = "UYARI: Zaten $appDisplay ($curPkg) uygulaması içindesin! Aynı uygulamayı tekrar open_app ile açma; mevcut ekrandaki öğeye tap_id/long_press_id/tap_xy ile dokun veya uygulama içi arama çubuğuna / büyüteç ikonuna tap_and_type ile aranan ifadeyi yaz.",
+                logNote = "zaten açık olan $curPkg için open_app engellendi"
+            )
+        }
+
+        if (isSameScreenGoal(goal)) {
+            return NavDecision(
+                allowed = false,
+                warningForPrompt = "UYARI: Kullanıcı bu ekrandaki öğe üzerinde işlem istedi. ASLA open_app veya back kullanma; doğrudan mevcut ekrandaki öğeye tap_id, long_press_id veya tap_xy uygula!",
+                logNote = "aynı ekran görevinde open_app engellendi"
+            )
+        }
+
+        val opensSoFar = if (targetKey.isNotEmpty()) openAppCountByKey[targetKey] ?: 0 else 0
+        if (opensSoFar >= 2) {
+            return NavDecision(
+                allowed = false,
+                warningForPrompt = "UYARI: '$requestedApp' uygulaması bu görevde zaten $opensSoFar kez açıldı; çık-gir döngüsünü önlemek için tekrar open_app engellendi. Mevcut ekrandaki öğelerle veya arama çubuğuyla devam et.",
+                logNote = "$targetKey çık-gir open_app ($opensSoFar) engellendi"
+            )
+        }
+
+        // Allow 1 recovery open_app from Launcher if back accidentally dropped us out, with an immediate warning
+        if (opensSoFar == 1 && isLauncherPackage(curPkg, defaultLauncherPkg) && targetPkg.isNotEmpty() && targetPkg == lastExitedPkgToLauncher) {
+            return NavDecision(
+                allowed = true,
+                warningForPrompt = "UYARI: Az önce back tuşu seni '$requestedApp' uygulamasından ana ekrana çıkardı. Uygulamaya dönüldüğünde tekrar back basma; aradığın kişi/içerik görünmüyorsa uygulama içi arama çubuğuna / büyüteç ikonuna tap_and_type ile yaz!"
+            )
+        }
+
+        return NavDecision(allowed = true)
+    }
+
+    fun recordActionExecuted(
+        actionName: String,
+        activePkg: String,
+        resolvedTargetPkg: String? = null,
+        requestedApp: String = ""
+    ) {
+        val act = actionName.trim().lowercase(Locale.ROOT)
+        val pkg = activePkg.trim().lowercase(Locale.ROOT)
+        lastExecutedAction = act
+        when (act) {
+            "back" -> {
+                lastBackFromPkg = pkg
+                lastBackFromUiHash = currentUiHash
+                consecutiveBackInSamePkg++
+            }
+            "open_app" -> {
+                consecutiveBackInSamePkg = 0
+                navigatedDeeperSinceReentry = false
+                val key = resolvedTargetPkg?.trim()?.lowercase(Locale.ROOT)?.ifEmpty { null }
+                    ?: TurkishText.foldTrWords(requestedApp)
+                if (key.isNotEmpty()) {
+                    openAppCountByKey[key] = (openAppCountByKey[key] ?: 0) + 1
+                }
+            }
+            else -> {
+                consecutiveBackInSamePkg = 0
+                if (act in setOf("tap_id", "tap_xy", "tap_and_type", "scroll_and_find", "search_in_app")) {
+                    navigatedDeeperSinceReentry = true
+                }
+            }
+        }
+    }
+
+    fun resetOnUserSteering() {
+        consecutiveBackInSamePkg = 0
+        uiChangedSinceLastBack = true
+        navigatedDeeperSinceReentry = false
+        backCausedLauncherExitPkgs.clear()
+        lastExitedPkgToLauncher = null
+        openAppCountByKey.clear()
+    }
+}

@@ -883,6 +883,181 @@ class SkydiveLogicTest {
         assertEquals(null, guard.buildStuckWarning("tap_id(9)"))
         assertFalse(guard.shouldBlockRepeatedAction("tap_id:9"))
     }
+
+    @Test
+    fun retryExecutorHandles503WithProgressiveBackoffAndNoFallbackAction() {
+        // 503 failing across all 3 retries (4 total calls) -> sleeps 2s, 4s, 6s (total 12s) and throws exact message
+        var calls = 0
+        val sleepBuckets = mutableListOf<Long>()
+        var currentSleep = 0L
+        val statuses = mutableListOf<String>()
+        try {
+            AgentRetryExecutor.execute(
+                maxTransientRetries = 3,
+                maxJsonRetries = 1,
+                retryDelaysMs = AgentRetryExecutor.DEFAULT_TRANSIENT_RETRY_DELAYS_MS,
+                sleepFn = { currentSleep += it },
+                onRetryStatus = { msg ->
+                    if (currentSleep > 0L) {
+                        sleepBuckets.add(currentSleep)
+                        currentSleep = 0L
+                    }
+                    statuses.add(msg)
+                },
+                callModel = {
+                    if (currentSleep > 0L) {
+                        sleepBuckets.add(currentSleep)
+                        currentSleep = 0L
+                    }
+                    calls++
+                    throw HttpRetryableException(503, "HTTP 503")
+                }
+            )
+            fail("Expected AgentFriendlyException after 3 HTTP 503 retries")
+        } catch (e: AgentFriendlyException) {
+            assertEquals(4, calls)
+            assertEquals(listOf(2000L, 4000L, 6000L), sleepBuckets)
+            assertEquals(
+                listOf(
+                    "Sunucu yoğun (503), tekrar deneniyor (1/3)...",
+                    "Sunucu yoğun (503), tekrar deneniyor (2/3)...",
+                    "Sunucu yoğun (503), tekrar deneniyor (3/3)..."
+                ),
+                statuses
+            )
+            assertEquals(
+                "Gemini sunucusu geçici olarak yoğun (503), birazdan tekrar dene",
+                e.message
+            )
+        }
+
+        // HTTP 500/502/504 and transient IOException also retry without executing empty/fallback actions
+        for (transientCode in listOf(500, 502, 504)) {
+            var attempts = 0
+            val res = AgentRetryExecutor.execute(
+                sleepFn = {},
+                callModel = {
+                    attempts++
+                    if (attempts == 1) throw HttpRetryableException(transientCode, "HTTP $transientCode")
+                    """{"action":"tap_id","params":{"id":3}}"""
+                }
+            )
+            assertEquals("tap_id", res.action)
+            assertEquals(2, attempts)
+        }
+
+        var ioAttempts = 0
+        val ioRes = AgentRetryExecutor.execute(
+            sleepFn = {},
+            callModel = {
+                ioAttempts++
+                if (ioAttempts <= 2) throw java.io.IOException("connection reset")
+                """{"action":"done","params":{"speak":"Hazır"}}"""
+            }
+        )
+        assertEquals("done", ioRes.action)
+        assertEquals(3, ioAttempts)
+    }
+
+    @Test
+    fun appNavigationGuardFormatsAppHeaderAndDetectsLauncherAndSearch() {
+        assertEquals(
+            "Şu anki uygulama: WhatsApp (com.whatsapp)",
+            AppNavigationGuard.formatActiveAppHeader("WhatsApp", "com.whatsapp")
+        )
+        assertEquals("WhatsApp", AppNavigationGuard.knownAppNameForPackage("com.whatsapp"))
+        assertEquals("Instagram", AppNavigationGuard.knownAppNameForPackage("com.instagram.android"))
+        assertEquals("Ana Ekran", AppNavigationGuard.knownAppNameForPackage("com.sec.android.app.launcher"))
+
+        assertTrue(AppNavigationGuard.isLauncherPackage("com.sec.android.app.launcher"))
+        assertTrue(AppNavigationGuard.isLauncherPackage("com.google.android.apps.nexuslauncher"))
+        assertTrue(AppNavigationGuard.isLauncherPackage("com.miui.home"))
+        assertTrue(AppNavigationGuard.isLauncherPackage("com.custom.home", defaultLauncherPkg = "com.custom.home"))
+        assertFalse(AppNavigationGuard.isLauncherPackage("com.whatsapp"))
+
+        val searchNodes = listOf(
+            SomNode(1, 0, 0, 100, 100, 50, 50, 50, 50, "Ara", "menuitem_search", true, false, false, false, false)
+        )
+        val plainNodes = listOf(
+            SomNode(1, 0, 0, 100, 100, 50, 50, 50, 50, "Gönder", "send", true, false, false, false, false)
+        )
+        assertTrue(AppNavigationGuard.hasInAppSearchNode(searchNodes))
+        assertFalse(AppNavigationGuard.hasInAppSearchNode(plainNodes))
+    }
+
+    @Test
+    fun appNavigationGuardBlocksSameScreenBackAndRedundantOpenApp() {
+        val guard = AppNavigationGuard()
+        guard.observeScreen("com.whatsapp", "ui1", "com.sec.android.app.launcher")
+
+        assertTrue(AppNavigationGuard.isSameScreenGoal("bu ekrandaki mesajı sil"))
+        assertTrue(AppNavigationGuard.isSameScreenGoal("buna bas"))
+        assertFalse(AppNavigationGuard.isSameScreenGoal("bu ekrandaki fotoğrafı kaydet sonra Instagram aç"))
+
+        // Same-screen goal blocks both back and open_app
+        val backSameScreen = guard.evaluateBack("bu ekrandaki mesajı sil", "com.whatsapp", "WhatsApp", hasInAppSearch = false)
+        assertFalse(backSameScreen.allowed)
+        assertTrue(backSameScreen.warningForPrompt!!.contains("ASLA back veya open_app"))
+
+        val openSameScreen = guard.evaluateOpenApp("bu ekrandaki mesajı sil", "instagram", "com.instagram.android", "com.whatsapp", "WhatsApp")
+        assertFalse(openSameScreen.allowed)
+
+        // Already inside com.whatsapp -> open_app("whatsapp") blocked immediately
+        val redundantOpen = guard.evaluateOpenApp("WhatsApp'ta KisiAlfa'ya mesaj at", "whatsapp", "com.whatsapp", "com.whatsapp", "WhatsApp")
+        assertFalse(redundantOpen.allowed)
+        assertTrue(redundantOpen.warningForPrompt!!.contains("Zaten WhatsApp"))
+    }
+
+    @Test
+    fun appNavigationGuardPreventsExitReenterLoopToLauncher() {
+        val launcher = "com.sec.android.app.launcher"
+
+        // Scenario A: Inside WhatsApp chat -> 1st back allowed -> Chats screen has search icon -> 2nd back blocked before launcher exit
+        val guardA = AppNavigationGuard()
+        guardA.observeScreen("com.whatsapp", "chat_screen", launcher)
+        assertTrue(guardA.evaluateBack("WhatsApp'ta KisiAlfa sohbetini aç", "com.whatsapp", "WhatsApp", hasInAppSearch = false, defaultLauncherPkg = launcher).allowed)
+        guardA.recordActionExecuted("back", "com.whatsapp")
+
+        guardA.observeScreen("com.whatsapp", "chats_list", launcher)
+        val secondBack = guardA.evaluateBack("WhatsApp'ta KisiAlfa sohbetini aç", "com.whatsapp", "WhatsApp", hasInAppSearch = true, defaultLauncherPkg = launcher)
+        assertFalse(secondBack.allowed)
+        assertTrue(secondBack.warningForPrompt!!.contains("tap_and_type"))
+
+        // Scenario B: Back accidentally exits to launcher -> allow 1 recovery open_app with warning, then block repeat back and 3rd open_app
+        val guardB = AppNavigationGuard()
+        guardB.observeScreen(launcher, "home_1", launcher)
+        assertTrue(guardB.evaluateOpenApp("WhatsApp'ta KisiAlfa bul", "whatsapp", "com.whatsapp", launcher, "Ana Ekran", launcher).allowed)
+        guardB.recordActionExecuted("open_app", launcher, "com.whatsapp", "whatsapp")
+
+        guardB.observeScreen("com.whatsapp", "chats_root", launcher)
+        assertTrue(guardB.evaluateBack("WhatsApp'ta KisiAlfa bul", "com.whatsapp", "WhatsApp", hasInAppSearch = false, defaultLauncherPkg = launcher).allowed)
+        guardB.recordActionExecuted("back", "com.whatsapp")
+
+        // Dropped to launcher after back!
+        guardB.observeScreen(launcher, "home_1", launcher)
+        // Back on launcher is blocked
+        assertFalse(guardB.evaluateBack("WhatsApp'ta KisiAlfa bul", launcher, "Ana Ekran", hasInAppSearch = false, defaultLauncherPkg = launcher).allowed)
+        // Recovery open_app allowed once with warning
+        val recovery = guardB.evaluateOpenApp("WhatsApp'ta KisiAlfa bul", "whatsapp", "com.whatsapp", launcher, "Ana Ekran", launcher)
+        assertTrue(recovery.allowed)
+        assertTrue(recovery.warningForPrompt != null)
+        guardB.recordActionExecuted("open_app", launcher, "com.whatsapp", "whatsapp")
+
+        // Back inside WhatsApp: immediate back is now blocked to stop çık-gir loop!
+        guardB.observeScreen("com.whatsapp", "chats_root", launcher)
+        val repeatBack = guardB.evaluateBack("WhatsApp'ta KisiAlfa bul", "com.whatsapp", "WhatsApp", hasInAppSearch = false, defaultLauncherPkg = launcher)
+        assertFalse(repeatBack.allowed)
+
+        // And a 3rd open_app for com.whatsapp from launcher is blocked
+        guardB.observeScreen(launcher, "home_1", launcher)
+        val thirdOpen = guardB.evaluateOpenApp("WhatsApp'ta KisiAlfa bul", "whatsapp", "com.whatsapp", launcher, "Ana Ekran", launcher)
+        assertFalse(thirdOpen.allowed)
+
+        // Explicit back goal is always allowed, and mid-task steering resets guard
+        assertTrue(guardB.evaluateBack("geri git", "com.whatsapp", "WhatsApp", hasInAppSearch = true, defaultLauncherPkg = launcher).allowed)
+        guardB.resetOnUserSteering()
+        assertTrue(guardB.evaluateOpenApp("WhatsApp'ı aç", "whatsapp", "com.whatsapp", launcher, "Ana Ekran", launcher).allowed)
+    }
 }
 
 
