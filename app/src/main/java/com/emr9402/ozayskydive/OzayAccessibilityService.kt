@@ -2125,6 +2125,93 @@ class OzayAccessibilityService : AccessibilityService() {
         return false
     }
 
+    private val appLabelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private fun getDefaultLauncherPackage(): String? {
+        return try {
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val resolved = packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            resolved?.activityInfo?.packageName?.takeIf { it.isNotBlank() && it != "android" }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun resolveAppDisplayName(pkg: String): String {
+        val cleanPkg = pkg.trim()
+        if (cleanPkg.isEmpty() || cleanPkg == "bilinmiyor") return "Bilinmiyor"
+        appLabelCache[cleanPkg]?.let { return it }
+        val defaultLauncher = getDefaultLauncherPackage()
+        val label = try {
+            val info = packageManager.getApplicationInfo(cleanPkg, 0)
+            packageManager.getApplicationLabel(info)?.toString()?.trim().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }.ifEmpty {
+            AppNavigationGuard.knownAppNameForPackage(cleanPkg, defaultLauncher)
+        }
+        val finalLabel = if (AppNavigationGuard.isLauncherPackage(cleanPkg, defaultLauncher) &&
+            !TurkishText.foldTrWords(label).contains("ana ekran") &&
+            !TurkishText.foldTrWords(label).contains("launcher")
+        ) {
+            "$label (Ana Ekran)"
+        } else {
+            label
+        }
+        appLabelCache[cleanPkg] = finalLabel
+        return finalLabel
+    }
+
+    private fun resolveSingleAppPackage(rawQuery: String, currentActivePkg: String): String? {
+        val qTrim = rawQuery.trim()
+        if (qTrim.isEmpty()) return null
+        if (qTrim.contains(".") && !qTrim.contains(" ")) {
+            return qTrim.lowercase(Locale.ROOT)
+        }
+        val q = TurkishText.foldTrWords(qTrim)
+        if (q.isEmpty()) return null
+
+        APP_ALIASES[q]?.let { candidates ->
+            if (currentActivePkg.isNotBlank() && candidates.any { it.equals(currentActivePkg, ignoreCase = true) }) {
+                return currentActivePkg.lowercase(Locale.ROOT)
+            }
+            candidates.firstOrNull { pkg ->
+                try { packageManager.getLaunchIntentForPackage(pkg) != null } catch (_: Exception) { false }
+            }?.let { return it.lowercase(Locale.ROOT) }
+            candidates.firstOrNull()?.let { return it.lowercase(Locale.ROOT) }
+        }
+
+        if (cachedApps.isEmpty()) refreshInstalledAppsCache()
+        val apps = cachedApps
+        apps.firstOrNull { it.first == q }?.let { return it.second.lowercase(Locale.ROOT) }
+
+        val qTokens = q.split(" ").filter { it.isNotEmpty() }
+        apps.firstOrNull { (label, _) ->
+            val lTokens = label.split(" ").filter { it.isNotEmpty() }
+            if (qTokens.size == 1) {
+                val qt = qTokens[0]
+                lTokens.any { it == qt } || (qt.length >= 3 && lTokens.any { it.startsWith(qt) })
+            } else {
+                qTokens.all { qt -> lTokens.any { it == qt || (qt.length >= 3 && it.startsWith(qt)) } }
+            }
+        }?.let { return it.second.lowercase(Locale.ROOT) }
+
+        if (q.length >= 3) {
+            apps.firstOrNull { it.first.contains(q) }?.let { return it.second.lowercase(Locale.ROOT) }
+        }
+        return null
+    }
+
+    private fun resolveTargetPackageForApp(nameOrPkg: String, currentActivePkg: String = ""): String? {
+        val fixed = TurkishText.fixSpeechTypos(nameOrPkg.trim())
+        resolveSingleAppPackage(fixed, currentActivePkg)?.let { return it }
+        val stripped = TurkishText.stripTurkishAccusative(fixed)
+        if (stripped != fixed) {
+            resolveSingleAppPackage(stripped, currentActivePkg)?.let { return it }
+        }
+        return null
+    }
+
     private fun launchAppByName(nameOrPkg: String): Boolean {
         val fixed = TurkishText.fixSpeechTypos(nameOrPkg.trim())
         if (launchSingleAppCandidate(fixed)) return true
@@ -2218,6 +2305,7 @@ class OzayAccessibilityService : AccessibilityService() {
 
     private data class SomObservation(
         val activePackage: String,
+        val activeAppName: String,
         val screenWidth: Int,
         val screenHeight: Int,
         val nodes: List<SomNode>,
@@ -2240,6 +2328,7 @@ class OzayAccessibilityService : AccessibilityService() {
         val root = getActiveAppRootNode()
             ?: return SomObservation(
                 activePackage = "bilinmiyor",
+                activeAppName = "Bilinmiyor",
                 screenWidth = sw,
                 screenHeight = sh,
                 nodes = emptyList(),
@@ -2248,6 +2337,7 @@ class OzayAccessibilityService : AccessibilityService() {
                 uiHash = "empty"
             )
         val pkg = root.packageName?.toString().orEmpty().ifEmpty { "bilinmiyor" }
+        val appName = resolveAppDisplayName(pkg)
         val nodes = ArrayList<SomNode>()
         val passiveTexts = ArrayList<String>()
         val seenInteractive = HashSet<String>()
@@ -2315,7 +2405,7 @@ class OzayAccessibilityService : AccessibilityService() {
         walk(root)
         val summary = SomFormatter.formatForPrompt(nodes, passiveTexts)
         val hash = SomFormatter.computeUiHash(pkg, nodes, passiveTexts)
-        return SomObservation(pkg, sw, sh, nodes, passiveTexts, summary, hash)
+        return SomObservation(pkg, appName, sw, sh, nodes, passiveTexts, summary, hash)
     }
 
     private data class RenderedAnnotation(
@@ -4006,6 +4096,8 @@ class OzayAccessibilityService : AccessibilityService() {
             val steeringInstructions = mutableListOf<String>()
             var currentPlan: List<String> = emptyList()
             val loopGuard = LoopGuard()
+            val navGuard = AppNavigationGuard()
+            val defaultLauncherPkg = getDefaultLauncherPackage()
             var lastActionDesc = ""
             var pendingExtraWarning: String? = null
             var pendingShareConfirmContext = ""
@@ -4022,6 +4114,7 @@ class OzayAccessibilityService : AccessibilityService() {
                 if (added) {
                     pendingSteeringWake = false
                     loopGuard.resetOnUserSteering()
+                    navGuard.resetOnUserSteering()
                     effectiveMaxSteps = (effectiveMaxSteps + 4).coerceAtMost(28)
                 }
             }
@@ -4055,18 +4148,21 @@ class OzayAccessibilityService : AccessibilityService() {
 
                     val screenSig = "${obs.activePackage}|${obs.uiHash}|${shot.visualHash}"
                     loopGuard.observeScreen(screenSig)
+                    navGuard.observeScreen(obs.activePackage, obs.uiHash, defaultLauncherPkg)
                     val loopWarning = loopGuard.buildStuckWarning(lastActionDesc)
 
-                    val screenInfo = "${obs.screenWidth}x${obs.screenHeight} paket=${obs.activePackage} (koordinatlar 0..1000 normalize)"
+                    val screenInfo = "${obs.screenWidth}x${obs.screenHeight} (koordinatlar 0..1000 normalize)"
 
                     drainSteering(step)
 
-                    // 2. THINK & PLAN: Ask Gemini with full original goal, live steering, plan, memory, screenshot status, SoM image + UI tree
+                    // 2. THINK & PLAN: Ask Gemini with full original goal, active app/package, live steering, plan, memory, screenshot status, SoM image + UI tree
                     val act = GeminiAgentClient.requestNextAction(
                         ctx = this,
                         goal = cleanGoal,
                         step = step,
                         maxSteps = effectiveMaxSteps,
+                        activeAppName = obs.activeAppName,
+                        activePackage = obs.activePackage,
                         screenInfo = screenInfo,
                         uiSummary = obs.uiSummaryText,
                         currentPlan = currentPlan,
@@ -4080,13 +4176,15 @@ class OzayAccessibilityService : AccessibilityService() {
                         secureScreenWarning = secureWarning,
                         extraWarning = pendingExtraWarning,
                         shouldAbort = { stopFlag.get() },
-                        onRetryStatus = { msg -> setStatus("Adım $step/$effectiveMaxSteps · $msg", "#FBBF24") }
+                        onRetryStatus = { msg -> setStatus("⏳ $msg", "#FBBF24") }
                     )
                     pendingExtraWarning = null
 
                     if (act.plan.isNotEmpty()) {
                         currentPlan = act.plan
                     }
+
+                    val effectiveGoal = steeringInstructions.lastOrNull()?.takeIf { it.isNotBlank() } ?: cleanGoal
 
                     // Block consecutive capture_shot / save_screenshot when screen did not change
                     if (loopGuard.shouldBlockConsecutiveCapture(act.action)) {
@@ -4097,6 +4195,44 @@ class OzayAccessibilityService : AccessibilityService() {
                         continue
                     }
 
+                    // Code-level exit-reenter (çık-gir) & same-screen guard for back and open_app
+                    var resolvedOpenAppPkg: String? = null
+                    var postActionNavWarning: String? = null
+                    if (act.action == "back") {
+                        val navDec = navGuard.evaluateBack(
+                            goal = effectiveGoal,
+                            activePkg = obs.activePackage,
+                            activeAppName = obs.activeAppName,
+                            hasInAppSearch = AppNavigationGuard.hasInAppSearchNode(obs.nodes),
+                            defaultLauncherPkg = defaultLauncherPkg
+                        )
+                        if (!navDec.allowed) {
+                            completedSteps.add("Adım $step: back engellendi (${navDec.logNote ?: "çık-gir koruması"})")
+                            pendingExtraWarning = navDec.warningForPrompt
+                            sleepInterruptible(150L)
+                            step++
+                            continue
+                        }
+                    } else if (act.action == "open_app") {
+                        resolvedOpenAppPkg = resolveTargetPackageForApp(act.app, obs.activePackage)
+                        val navDec = navGuard.evaluateOpenApp(
+                            goal = effectiveGoal,
+                            requestedApp = act.app,
+                            resolvedTargetPkg = resolvedOpenAppPkg,
+                            activePkg = obs.activePackage,
+                            activeAppName = obs.activeAppName,
+                            defaultLauncherPkg = defaultLauncherPkg
+                        )
+                        if (!navDec.allowed) {
+                            completedSteps.add("Adım $step: open_app(${act.app}) engellendi (${navDec.logNote ?: "çık-gir koruması"})")
+                            pendingExtraWarning = navDec.warningForPrompt
+                            sleepInterruptible(150L)
+                            step++
+                            continue
+                        }
+                        postActionNavWarning = navDec.warningForPrompt
+                    }
+
                     val actionSig = "${act.action}:${act.id}:${act.x / 15}:${act.y / 15}:${act.direction}:${act.text.take(16)}:${act.app}:${act.contact.take(16)}:${act.url.take(20)}"
                     if (loopGuard.shouldBlockRepeatedAction(actionSig)) {
                         completedSteps.add("Adım $step: aynı aksiyon ($actionSig) takılma nedeniyle engellendi")
@@ -4104,7 +4240,7 @@ class OzayAccessibilityService : AccessibilityService() {
                             setStatus("⚠ Ekran değişmediği için durduruldu", "#F59E0B")
                             break
                         }
-                        pendingExtraWarning = "UYARI: Aynı aksiyon üst üste ekranı değiştirmedi ve engellendi. Farklı buton, koordinat, kaydırma veya geri tuşu dene."
+                        pendingExtraWarning = "UYARI: Aynı aksiyon üst üste ekranı değiştirmedi ve engellendi. Farklı buton, koordinat, kaydırma veya uygulama içi arama çubuğuna tap_and_type dene."
                         step++
                         continue
                     }
@@ -4289,6 +4425,7 @@ class OzayAccessibilityService : AccessibilityService() {
                             sleepInterruptible(act.durationMs.coerceIn(200L, 5000L))
                             completedSteps.add("Adım $step: wait(${act.durationMs}ms)")
                             loopGuard.recordExecutedAction(act.action)
+                            navGuard.recordActionExecuted(act.action, obs.activePackage)
                             step++
                             continue
                         }
@@ -4296,6 +4433,7 @@ class OzayAccessibilityService : AccessibilityService() {
                             performGlobalAction(GLOBAL_ACTION_BACK)
                             completedSteps.add("Adım $step: back")
                             loopGuard.recordExecutedAction(act.action)
+                            navGuard.recordActionExecuted("back", obs.activePackage)
                             minSettleMs = 700L
                             maxWaitMs = 1100L
                         }
@@ -4420,6 +4558,12 @@ class OzayAccessibilityService : AccessibilityService() {
                             val ok = launchAppByName(act.app)
                             completedSteps.add("Adım $step: open_app(${act.app})=${if (ok) "ok" else "bulunamadı"}")
                             loopGuard.recordExecutedAction(act.action)
+                            if (ok) {
+                                navGuard.recordActionExecuted("open_app", obs.activePackage, resolvedOpenAppPkg, act.app)
+                                if (postActionNavWarning != null) {
+                                    pendingExtraWarning = postActionNavWarning
+                                }
+                            }
                             minSettleMs = if (ok) 1100L else 700L
                             maxWaitMs = if (ok) 1500L else 950L
                         }
@@ -4521,6 +4665,7 @@ class OzayAccessibilityService : AccessibilityService() {
                             val q = act.question.ifBlank { act.speak.ifBlank { "Devam etmek için bilgi verir misin?" } }
                             val answer = requestUserInput(q)
                             loopGuard.recordExecutedAction(act.action)
+                            navGuard.recordActionExecuted(act.action, obs.activePackage)
                             if (answer == null) {
                                 setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                 break
@@ -4541,6 +4686,10 @@ class OzayAccessibilityService : AccessibilityService() {
                             minSettleMs = 350L
                             maxWaitMs = 600L
                         }
+                    }
+
+                    if (act.action !in setOf("back", "open_app")) {
+                        navGuard.recordActionExecuted(act.action, obs.activePackage)
                     }
 
                     waitForScreenToSettle(

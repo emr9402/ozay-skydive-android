@@ -24,7 +24,7 @@ object GeminiAgentClient {
         "ZORUNLU JSON ŞEMASI:\n" +
         "{\n" +
         "  \"plan\": [\"Adım 1...\", \"Adım 2...\", \"Adım 3...\"],\n" +
-        "  \"thought\": \"Şu an ekranda ne görüyorum, önceki adım gerçekten oldu mu, hedefe en hızlı ve hatasız sonraki adım ne?\",\n" +
+        "  \"thought\": \"Şu an hangi uygulamanın hangi ekranındayım, önceki adım gerçekten oldu mu ve hedefe gitmek için neye basmalıyım?\",\n" +
         "  \"step_label\": \"Kısa Türkçe durum (Pill üzerinde gösterilecek)\",\n" +
         "  \"action\": \"aksiyon_adi\",\n" +
         "  \"params\": {}\n" +
@@ -74,12 +74,16 @@ object GeminiAgentClient {
         "3) Tekrar Ekran Görüntüsü Çekme: has_saved_screenshot=true ise ve ekran değişmediyse tekrar capture_shot çağırma; doğrudan share_last_shot veya sıradaki adıma geç.\n" +
         "4) Ekran Görüntüsü Gönderme Akışı: (a) hedef uygulamayı/ekranı aç, (b) capture_shot çağır, (c) share_last_shot(app=\"whatsapp\"|\"sms\"|\"share\", contact_name=\"...\", caption=\"...\") çağır, (d) açılan ekranda gerekirse kişiyi seçip son Gönder butonuna confirm_required=true ile tıkla, (e) gönderildiğini ekranda doğrulayınca done dön.\n" +
         "5) Güvenlik: Mesaj/görsel gönderme, arama, silme, satın alma, ödeme veya hassas butonlarda HER ZAMAN confirm_required=true ve açıklayıcı confirm_text ekle. WhatsApp/SMS metin mesajı ve aramalarda whatsapp_send, sms_send, call_contact kullan.\n" +
-        "6) Takılma Koruması: 'Önceki aksiyon ekranı değiştirmedi' uyarısı varsa AYNI aksiyonu tekrarlama; farklı buton, koordinat, kaydırma (swipe/scroll_and_find) veya back dene (maks. 20 adım).\n" +
+        "6) Takılma Koruması: 'Önceki aksiyon ekranı değiştirmedi' uyarısı varsa AYNI aksiyonu tekrarlama; farklı buton, koordinat, kaydırma (swipe/scroll_and_find) veya uygulama içi arama dene (maks. 20 adım).\n" +
         "7) SoM Önceliği: Etiketli öğelerde tap_id, yalnızca UI ağacında olmayan görsel/ikon/WebView öğelerinde 0..1000 tap_xy kullan.\n" +
         "8) Kullanıcı kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim, değil) yalnızca son düzeltilmiş komutu uygula.\n" +
         "9) Evrensel Arama & Metin Yazma: Kullanıcı hangi uygulamada veya web sitesinde olursa olsun (WhatsApp büyüteç veya 'Meta AI'a sor veya ara', Google uygulaması arama çubuğu, Chrome adres çubuğu veya web sayfası içi form/input/textarea, Instagram, Telegram, YouTube, Ayarlar vb.) ekrandaki herhangi bir arama çubuğuna, büyüteç ikonuna veya metin kutusuna doğrudan tap_and_type (kutu zaten açıksa type_text) kullan. Mevcut metni silip yenisini yazmak için clear_first=true, aramayı/formu göndermek için submit=true ver. Yazıp/aradıktan sonra hemen done dönme; bir sonraki adımda yeni ekranı gözlemleyip çıkan sonuç listesinde doğru kişiye veya öğeye tıkla.\n" +
         "10) Öğretici Mod (Bana Göster / Nasıl Yapılır): Kullanıcı bir işlemi senin yapmanı değil, 'bana göster', 'nereden açılır', 'nasıl yapılır', 'işaretle', 'öğret' diyerek göstermeni isterse son butona KENDİN TIKLAMA; ilgili ekrana kadar git, hedef öğeyi annotate_screen (circle, arrow, highlight veya callout) ile işaretleyip Türkçe açıklama balonunu çiz ve ardından done dön ki çizim ekranda kalsın ve kullanıcı kendisi dokunabilsin. Kullanıcı 'yazıyı sarı, arka planı siyah yap' gibi renk tercihi söylerse text_color ve bg_color alanlarını özelleştir.\n" +
-        "11) Çalışırken Canlı Yönlendirme (Mid-Task Steering): Prompt içinde 'Kullanıcının Canlı Yönlendirmeleri' varsa kullanıcı görev çalışırken araya girip yön değiştirmiştir; görevi sıfırlamadan EN SON yönlendirmeyi birincil hedef kabul edip plan listesini anında güncelle."
+        "11) Çalışırken Canlı Yönlendirme (Mid-Task Steering): Prompt içinde 'Kullanıcının Canlı Yönlendirmeleri' varsa kullanıcı görev çalışırken araya girip yön değiştirmiştir; görevi sıfırlamadan EN SON yönlendirmeyi birincil hedef kabul edip plan listesini anında güncelle.\n" +
+        "12) Konum Analizi (Zorunlu): Her adımda 'thought' alanında önce 'Şu an hangi uygulamanın hangi ekranındayım ve hedefe gitmek için neye basmalıyım?' sorusunu yanıtla; prompttaki 'Şu anki uygulama: <Ad> (<paket>)' bilgisini mutlaka dikkate al.\n" +
+        "13) Aynı Ekrandaki İşlemler: Kullanıcı 'bu ekrandaki şuna bas / bunu sil / buradaki...' dediyse ASLA back veya open_app kullanma; doğrudan mevcut ekrandaki öğeye tap_id, long_press_id veya tap_xy uygula.\n" +
+        "14) Bulamazsa Önce Uygulama İçi Arama: Aranan kişi, sohbet, ayar veya içerik ekranda görünmüyorsa (veya 1 kez back ile uygulamanın ana ekranına dönülünce de yoksa), sonsuz kaydırmak ya da tekrar back'e basmak yerine o uygulamadaki arama çubuğuna / büyüteç ikonuna tap_and_type ile aranan ifadeyi yaz, bir sonraki adımda çıkan sonucu görüp tıkla.\n" +
+        "15) Çık-Gir Döngüsü Engeli: Zaten hedef uygulama içindeyken aynı paketi tekrar open_app ile açma ve üst üste back basıp ana ekrana (launcher) düşme; kullanıcı başka bir uygulama istemedikçe aktif uygulamadan çıkma."
 
     fun sanitizeModel(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
@@ -194,6 +198,8 @@ object GeminiAgentClient {
         goal: String,
         step: Int,
         maxSteps: Int,
+        activeAppName: String,
+        activePackage: String,
         screenInfo: String,
         uiSummary: String,
         currentPlan: List<String>,
@@ -219,6 +225,8 @@ object GeminiAgentClient {
             }
         }
         append("\nAdım: ").append(step).append("/").append(maxSteps)
+        append("\n").append(AppNavigationGuard.formatActiveAppHeader(activeAppName, activePackage))
+        append("\nEkran: ").append(screenInfo)
         append("\nMevcut Plan (plan):")
         if (currentPlan.isEmpty()) {
             append(" Henüz oluşturulmadı — ilk adımda plan oluştur.")
@@ -243,7 +251,6 @@ object GeminiAgentClient {
         if (activeAnnotationsCount > 0) {
             append("\nEkrandaki Aktif Çizim Sayısı: ").append(activeAnnotationsCount)
         }
-        append("\nEkran: ").append(screenInfo)
         if (!secureScreenWarning.isNullOrBlank()) {
             append("\nGüvenli Ekran Uyarısı: ").append(secureScreenWarning)
         }
@@ -322,6 +329,16 @@ object GeminiAgentClient {
         }
 
         val respJson = JSONObject(respText)
+        val embeddedError = respJson.optJSONObject("error")
+        if (embeddedError != null) {
+            val errCode = embeddedError.optInt("code", 0)
+            if (errCode == 429 || errCode in 500..599) {
+                throw HttpRetryableException(errCode, "HTTP $errCode")
+            }
+            if (errCode > 0) {
+                throw AgentFriendlyException("Sunucu şu an yanıt veremedi (HTTP $errCode). Lütfen tekrar dene.")
+            }
+        }
         return respJson
             .optJSONArray("candidates")?.optJSONObject(0)
             ?.optJSONObject("content")?.optJSONArray("parts")
@@ -333,6 +350,8 @@ object GeminiAgentClient {
         goal: String,
         step: Int,
         maxSteps: Int,
+        activeAppName: String,
+        activePackage: String,
         screenInfo: String,
         uiSummary: String,
         currentPlan: List<String>,
@@ -355,9 +374,9 @@ object GeminiAgentClient {
         val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
 
         return AgentRetryExecutor.execute(
-            maxTransientRetries = 2,
+            maxTransientRetries = 3,
             maxJsonRetries = 1,
-            retryDelayMs = 2000L,
+            retryDelaysMs = AgentRetryExecutor.DEFAULT_TRANSIENT_RETRY_DELAYS_MS,
             shouldAbort = shouldAbort,
             onRetryStatus = onRetryStatus,
             callModel = { jsonCorrectionHint ->
@@ -365,6 +384,8 @@ object GeminiAgentClient {
                     goal = goal,
                     step = step,
                     maxSteps = maxSteps,
+                    activeAppName = activeAppName,
+                    activePackage = activePackage,
                     screenInfo = screenInfo,
                     uiSummary = uiSummary,
                     currentPlan = currentPlan,
