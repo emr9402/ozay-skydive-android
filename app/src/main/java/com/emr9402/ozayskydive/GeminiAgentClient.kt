@@ -47,6 +47,9 @@ object GeminiAgentClient {
         "• Evrensel Ekran Görüntüsü Kaydetme & Gönderme (tüm Android telefonlarda çalışır):\n" +
         "  - capture_shot: {\"save_to_gallery\": false|true} — Skydive balonunu gizleyip temiz ekran görüntüsünü uygulama hafızasına (last_shot.jpg) kaydeder.\n" +
         "  - share_last_shot: {\"app\": \"whatsapp\"|\"sms\"|\"share\", \"contact_name\": \"...\", \"caption\": \"...\"} — Hafızadaki last_shot.jpg dosyasını FileProvider ile doğrudan istenen uygulamaya/kişiye paylaşım ekranı olarak açar (Samsung klavyesi veya galeri aramaya gerek yok).\n" +
+        "• Ekran Üstü Çizim & Öğretici Mod (Annotation Overlay — tıklamayı engellemez):\n" +
+        "  - annotate_screen: {\"shape\": \"circle\"|\"arrow\"|\"highlight\"|\"callout\", \"id\": 12 (veya \"x\":500,\"y\":500,\"x2\":-1,\"y2\":-1,\"radius\":75), \"label\": \"Kısa Türkçe açıklama\", \"color\": \"#38BDF8\", \"text_color\": \"#F8FAFC\", \"bg_color\": \"#EB0F172A\", \"clear_previous\": true, \"duration_ms\": 15000} (çoklu çizim için \"annotations\": [...] dizisi desteklenir).\n" +
+        "  - clear_annotations: {} — Ekrandaki tüm çizim ve açıklama balonlarını temizler.\n" +
         "• Donanım & Medya:\n" +
         "  - set_volume: {\"stream\": \"media\"|\"ring\"|\"alarm\"|\"notification\", \"mode\": \"up\"|\"down\"|\"mute\"|\"unmute\"|\"set\", \"level\": 0..100}\n" +
         "  - toggle_flashlight: {\"state\": \"on\"|\"off\"|\"toggle\"}\n" +
@@ -74,7 +77,9 @@ object GeminiAgentClient {
         "6) Takılma Koruması: 'Önceki aksiyon ekranı değiştirmedi' uyarısı varsa AYNI aksiyonu tekrarlama; farklı buton, koordinat, kaydırma (swipe/scroll_and_find) veya back dene (maks. 20 adım).\n" +
         "7) SoM Önceliği: Etiketli öğelerde tap_id, yalnızca UI ağacında olmayan görsel/ikon/WebView öğelerinde 0..1000 tap_xy kullan.\n" +
         "8) Kullanıcı kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim, değil) yalnızca son düzeltilmiş komutu uygula.\n" +
-        "9) Evrensel Arama & Metin Yazma: Kullanıcı hangi uygulamada veya web sitesinde olursa olsun (WhatsApp büyüteç veya 'Meta AI'a sor veya ara', Google uygulaması arama çubuğu, Chrome adres çubuğu veya web sayfası içi form/input/textarea, Instagram, Telegram, YouTube, Ayarlar vb.) ekrandaki herhangi bir arama çubuğuna, büyüteç ikonuna veya metin kutusuna doğrudan tap_and_type (kutu zaten açıksa type_text) kullan. Mevcut metni silip yenisini yazmak için clear_first=true, aramayı/formu göndermek için submit=true ver. Yazıp/aradıktan sonra hemen done dönme; bir sonraki adımda yeni ekranı gözlemleyip çıkan sonuç listesinde doğru kişiye veya öğeye tıkla."
+        "9) Evrensel Arama & Metin Yazma: Kullanıcı hangi uygulamada veya web sitesinde olursa olsun (WhatsApp büyüteç veya 'Meta AI'a sor veya ara', Google uygulaması arama çubuğu, Chrome adres çubuğu veya web sayfası içi form/input/textarea, Instagram, Telegram, YouTube, Ayarlar vb.) ekrandaki herhangi bir arama çubuğuna, büyüteç ikonuna veya metin kutusuna doğrudan tap_and_type (kutu zaten açıksa type_text) kullan. Mevcut metni silip yenisini yazmak için clear_first=true, aramayı/formu göndermek için submit=true ver. Yazıp/aradıktan sonra hemen done dönme; bir sonraki adımda yeni ekranı gözlemleyip çıkan sonuç listesinde doğru kişiye veya öğeye tıkla.\n" +
+        "10) Öğretici Mod (Bana Göster / Nasıl Yapılır): Kullanıcı bir işlemi senin yapmanı değil, 'bana göster', 'nereden açılır', 'nasıl yapılır', 'işaretle', 'öğret' diyerek göstermeni isterse son butona KENDİN TIKLAMA; ilgili ekrana kadar git, hedef öğeyi annotate_screen (circle, arrow, highlight veya callout) ile işaretleyip Türkçe açıklama balonunu çiz ve ardından done dön ki çizim ekranda kalsın ve kullanıcı kendisi dokunabilsin. Kullanıcı 'yazıyı sarı, arka planı siyah yap' gibi renk tercihi söylerse text_color ve bg_color alanlarını özelleştir.\n" +
+        "11) Çalışırken Canlı Yönlendirme (Mid-Task Steering): Prompt içinde 'Kullanıcının Canlı Yönlendirmeleri' varsa kullanıcı görev çalışırken araya girip yön değiştirmiştir; görevi sıfırlamadan EN SON yönlendirmeyi birincil hedef kabul edip plan listesini anında güncelle."
 
     fun sanitizeModel(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
@@ -163,6 +168,28 @@ object GeminiAgentClient {
             .apply()
     }
 
+    fun getActionSpeed(ctx: Context): ActionSpeedProfile {
+        val raw = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getString("action_speed", ActionSpeedProfile.NORMAL.key)
+        return ActionSpeedProfile.fromKey(raw)
+    }
+
+    fun setActionSpeed(ctx: Context, profile: ActionSpeedProfile) {
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("action_speed", profile.key)
+            .apply()
+    }
+
+    fun getCustomInstructions(ctx: Context): String =
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getString("custom_instructions", "")?.trim().orEmpty()
+
+    fun setCustomInstructions(ctx: Context, instructions: String) {
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("custom_instructions", instructions.trim())
+            .apply()
+    }
+
     private fun buildUserPrompt(
         goal: String,
         step: Int,
@@ -173,12 +200,24 @@ object GeminiAgentClient {
         completedSteps: List<String>,
         hasSavedScreenshot: Boolean,
         savedScreenshotPackage: String,
+        steeringInstructions: List<String>,
+        activeAnnotationsCount: Int,
+        customInstructions: String,
         loopWarning: String?,
         secureScreenWarning: String?,
         extraWarning: String?,
         jsonCorrectionHint: String?
     ): String = buildString {
         append("Kullanıcının Tam Komutu: ").append(goal)
+        if (customInstructions.isNotBlank()) {
+            append("\nÖzel Kullanıcı Talimatı: ").append(customInstructions)
+        }
+        if (steeringInstructions.isNotEmpty()) {
+            append("\nKullanıcının Canlı Yönlendirmeleri (SON TALİMAT ÖNCELİKLİDİR — görevi sıfırlamadan planı buna göre güncelle):")
+            steeringInstructions.forEachIndexed { idx, s ->
+                append("\n  ").append(idx + 1).append(". ").append(s)
+            }
+        }
         append("\nAdım: ").append(step).append("/").append(maxSteps)
         append("\nMevcut Plan (plan):")
         if (currentPlan.isEmpty()) {
@@ -200,6 +239,9 @@ object GeminiAgentClient {
         if (hasSavedScreenshot) {
             append(", çekildiği_uygulama=").append(savedScreenshotPackage.ifBlank { "bilinmiyor" })
             append(", dosya=last_shot.jpg")
+        }
+        if (activeAnnotationsCount > 0) {
+            append("\nEkrandaki Aktif Çizim Sayısı: ").append(activeAnnotationsCount)
         }
         append("\nEkran: ").append(screenInfo)
         if (!secureScreenWarning.isNullOrBlank()) {
@@ -298,6 +340,8 @@ object GeminiAgentClient {
         hasSavedScreenshot: Boolean,
         savedScreenshotPackage: String,
         screenshotBase64: String?,
+        steeringInstructions: List<String> = emptyList(),
+        activeAnnotationsCount: Int = 0,
         loopWarning: String? = null,
         secureScreenWarning: String? = null,
         extraWarning: String? = null,
@@ -307,6 +351,7 @@ object GeminiAgentClient {
         val key = getApiKey(ctx)
         require(key.isNotEmpty()) { "API anahtarı bulunamadı. Özay sohbetine giriş yap." }
         val model = getModel(ctx)
+        val customInstructions = getCustomInstructions(ctx)
         val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
 
         return AgentRetryExecutor.execute(
@@ -326,6 +371,9 @@ object GeminiAgentClient {
                     completedSteps = completedSteps,
                     hasSavedScreenshot = hasSavedScreenshot,
                     savedScreenshotPackage = savedScreenshotPackage,
+                    steeringInstructions = steeringInstructions,
+                    activeAnnotationsCount = activeAnnotationsCount,
+                    customInstructions = customInstructions,
                     loopWarning = loopWarning,
                     secureScreenWarning = secureScreenWarning,
                     extraWarning = extraWarning,

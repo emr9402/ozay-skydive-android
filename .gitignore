@@ -5,3 +5,8 @@ local.properties
 .idea/
 *.iml
 .DS_Store
+pc-skydive/config.json
+pc-skydive/__pycache__/
+pc-skydive/.venv/
+pc-skydive/venv/
+*.pyc

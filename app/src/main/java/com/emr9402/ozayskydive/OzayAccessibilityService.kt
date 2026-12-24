@@ -39,6 +39,9 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.text.InputType
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.util.Base64
 import android.util.TypedValue
 import android.view.Display
@@ -62,13 +65,18 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 class OzayAccessibilityService : AccessibilityService() {
 
@@ -158,10 +166,21 @@ class OzayAccessibilityService : AccessibilityService() {
     private var btnMic: TextView? = null
     private var btnStop: TextView? = null
     private var btnVision: TextView? = null
+    private var btnSpeed: TextView? = null
+    private var btnClearAnnot: TextView? = null
     private var inputRow: LinearLayout? = null
     private var etOverlayCmd: EditText? = null
     private var isExpanded = false
     private var isInputOpen = false
+
+    private var annotationOverlayView: SkydiveAnnotationView? = null
+    private var annotationAutoDismissRunnable: Runnable? = null
+    @Volatile
+    private var activeAnnotationsCount = 0
+
+    private val steeringQueue = ConcurrentLinkedQueue<String>()
+    @Volatile
+    private var pendingSteeringWake = false
 
     @Volatile
     private var activeConfirmLatch: CountDownLatch? = null
@@ -218,7 +237,10 @@ class OzayAccessibilityService : AccessibilityService() {
                 tts?.setSpeechRate(1.12f)
             }
         }
-        worker.execute { refreshInstalledAppsCache() }
+        worker.execute {
+            purgeExpiredCachedShots(maxAgeMs = 10L * 60L * 1000L)
+            refreshInstalledAppsCache()
+        }
         if (Settings.canDrawOverlays(this)) {
             showOverlay()
         }
@@ -265,6 +287,8 @@ class OzayAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         super.onDestroy()
         stopTask()
+        clearAllAnnotations()
+        purgeExpiredCachedShots(maxAgeMs = 0L)
         hideOverlay()
         try { cameraManager?.unregisterTorchCallback(torchCallback) } catch (_: Exception) {}
         speechRecognizer?.destroy()
@@ -288,12 +312,32 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun syncSpeedToggleUi() {
+        mainHandler.post {
+            val profile = GeminiAgentClient.getActionSpeed(this)
+            btnSpeed?.text = profile.icon
+        }
+    }
+
+    private fun enqueueOrRunGoal(rawText: String) {
+        val clean = TurkishText.fixSpeechTypos(TurkishText.resolveSelfCorrection(rawText.trim()))
+        if (clean.isEmpty()) return
+        if (running.get()) {
+            steeringQueue.offer(clean)
+            pendingSteeringWake = true
+            synchronized(uiEventMonitor) { uiEventMonitor.notifyAll() }
+            setStatus("🧭 Yönlendirme eklendi: ${clean.take(90)}", "#34D399")
+        } else {
+            runGoal(clean)
+        }
+    }
+
     fun runExternalGoal(goal: String) {
         mainHandler.post {
             if (overlayView == null && Settings.canDrawOverlays(this)) showOverlay()
             expandPill(true)
-            setStatus("⚡ $goal", "#38BDF8")
-            runGoal(goal)
+            setStatus(if (goal.length > 140) "⚡ …${goal.takeLast(130)}" else "⚡ $goal", "#38BDF8")
+            enqueueOrRunGoal(goal)
         }
     }
 
@@ -425,18 +469,39 @@ class OzayAccessibilityService : AccessibilityService() {
             val next = !GeminiAgentClient.isAlwaysVision(this)
             GeminiAgentClient.setAlwaysVision(this, next)
             btnVision?.text = if (next) "👁" else "⚡"
-            setStatus(if (next) "Tam Görsel Mod" else "Turbo Hibrit Mod", "#8AD8FF")
+            setStatus(if (next) "Canlı SoM Görsel Mod" else "Canlı SoM Mod", "#8AD8FF")
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(32)).apply { marginStart = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginStart = dp(5) }
             setPadding(0, 0, 0, 0)
         }
         btnVision = visionBtn
+
+        val speedBtn = makeChip(GeminiAgentClient.getActionSpeed(this).icon, "#1A2234", "#FDE68A") {
+            val next = GeminiAgentClient.getActionSpeed(this).next()
+            GeminiAgentClient.setActionSpeed(this, next)
+            btnSpeed?.text = next.icon
+            setStatus("Hız: ${next.icon} ${next.labelTr}", "#8AD8FF")
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginStart = dp(5) }
+            setPadding(0, 0, 0, 0)
+        }
+        btnSpeed = speedBtn
+
+        val clearAnnotBtn = makeChip("🧹", "#1A2234", "#34D399") {
+            clearAllAnnotations()
+            setStatus("Çizimler temizlendi", "#34D399")
+        }.apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginStart = dp(5) }
+            setPadding(0, 0, 0, 0)
+        }
+        btnClearAnnot = clearAnnotBtn
 
         val stop = makeChip("■", "#451A22", "#FCA5A5") {
             stopTask()
         }.apply {
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(32)).apply { marginStart = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginStart = dp(5) }
             setPadding(0, 0, 0, 0)
         }
         btnStop = stop
@@ -444,6 +509,8 @@ class OzayAccessibilityService : AccessibilityService() {
         btnRow.addView(mic)
         btnRow.addView(typeBtn)
         btnRow.addView(visionBtn)
+        btnRow.addView(speedBtn)
+        btnRow.addView(clearAnnotBtn)
         btnRow.addView(stop)
 
         val inRow = LinearLayout(this).apply {
@@ -481,8 +548,10 @@ class OzayAccessibilityService : AccessibilityService() {
             if (txt.isNotEmpty()) {
                 et.text.clear()
                 closeInputMode()
-                setStatus("⚡ $txt", "#38BDF8")
-                runGoal(txt)
+                if (!running.get()) {
+                    setStatus(if (txt.length > 140) "⚡ …${txt.takeLast(130)}" else "⚡ $txt", "#38BDF8")
+                }
+                enqueueOrRunGoal(txt)
             }
         }
         et.setOnEditorActionListener { _, actionId, _ ->
@@ -670,10 +739,28 @@ class OzayAccessibilityService : AccessibilityService() {
         if (isInputOpen) {
             closeInputMode()
         } else {
+            val spokenDraft = if (listeningSession.get()) {
+                val tail = pendingPartialChunk.trim()
+                val buf = voiceBuffer.toString().trim()
+                val combined = when {
+                    tail.isNotEmpty() && !buf.endsWith(tail, ignoreCase = true) ->
+                        (if (buf.isEmpty()) tail else "$buf $tail")
+                    else -> buf
+                }
+                stopListeningOnly()
+                TurkishText.fixSpeechTypos(combined)
+            } else ""
+
             isInputOpen = true
             inputRow?.visibility = View.VISIBLE
             setOverlayFocusable(true)
-            etOverlayCmd?.requestFocus()
+            etOverlayCmd?.let { et ->
+                if (spokenDraft.isNotEmpty() && et.text.isNullOrBlank()) {
+                    et.setText(spokenDraft)
+                    et.setSelection(spokenDraft.length)
+                }
+                et.requestFocus()
+            }
             mainHandler.postDelayed({
                 val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
                 etOverlayCmd?.let { imm.showSoftInput(it, InputMethodManager.SHOW_IMPLICIT) }
@@ -1210,6 +1297,7 @@ class OzayAccessibilityService : AccessibilityService() {
 
     fun hideOverlay() {
         cancelPendingConfirm()
+        clearAllAnnotations()
         overlayView?.let { v ->
             try { wm?.removeView(v) } catch (_: Exception) {}
         }
@@ -1223,6 +1311,8 @@ class OzayAccessibilityService : AccessibilityService() {
         btnMic = null
         btnStop = null
         btnVision = null
+        btnSpeed = null
+        btnClearAnnot = null
         inputRow = null
         etOverlayCmd = null
         isExpanded = false
@@ -1238,8 +1328,10 @@ class OzayAccessibilityService : AccessibilityService() {
 
     private fun setRunningUi(isRunning: Boolean) {
         mainHandler.post {
-            btnStop?.visibility = if (isRunning) View.VISIBLE else View.GONE
-            btnMic?.text = if (isRunning) "⚡ Çalışıyor" else "🎤 Konuş"
+            btnStop?.visibility = if (isRunning || listeningSession.get()) View.VISIBLE else View.GONE
+            if (!listeningSession.get()) {
+                btnMic?.text = if (isRunning) "🎤 Yönlendir" else "🎤 Konuş"
+            }
         }
     }
 
@@ -1250,18 +1342,41 @@ class OzayAccessibilityService : AccessibilityService() {
     }
 
     private fun showTapRipple(x: Int, y: Int) {
+        val duration = GeminiAgentClient.getActionSpeed(this).rippleDurationMs
         mainHandler.post {
             if (!Settings.canDrawOverlays(this)) return@post
-            val size = dp(38)
-            val ring = View(this).apply {
+            val outerSize = dp(44)
+            val innerSize = dp(12)
+            val container = android.widget.FrameLayout(this)
+            val outerRing = View(this).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(outerSize, outerSize, Gravity.CENTER)
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#4438BDF8"))
+                    setColor(Color.parseColor("#3338BDF8"))
                     setStroke(dp(2), Color.parseColor("#FF8AD8FF"))
                 }
             }
+            val glowRing = View(this).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#228B5CF6"))
+                    setStroke(dp(1), Color.parseColor("#CCA78BFA"))
+                }
+            }
+            val core = View(this).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(innerSize, innerSize, Gravity.CENTER)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#FFE0F2FE"))
+                }
+            }
+            container.addView(outerRing)
+            container.addView(glowRing)
+            container.addView(core)
+
             val rp = WindowManager.LayoutParams(
-                size, size,
+                outerSize, outerSize,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -1269,21 +1384,39 @@ class OzayAccessibilityService : AccessibilityService() {
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                this.x = (x - size / 2).coerceAtLeast(0)
-                this.y = (y - size / 2).coerceAtLeast(0)
+                this.x = (x - outerSize / 2).coerceAtLeast(0)
+                this.y = (y - outerSize / 2).coerceAtLeast(0)
             }
             try {
-                wm?.addView(ring, rp)
-                ring.animate().scaleX(1.6f).scaleY(1.6f).alpha(0f).setDuration(320).withEndAction {
-                    try { wm?.removeView(ring) } catch (_: Exception) {}
+                wm?.addView(container, rp)
+                outerRing.animate().scaleX(1.55f).scaleY(1.55f).alpha(0f).setDuration(duration).start()
+                glowRing.animate().scaleX(1.85f).scaleY(1.85f).alpha(0f).setDuration((duration * 0.9f).toLong()).start()
+                core.animate().scaleX(0.3f).scaleY(0.3f).alpha(0f).setDuration(duration).withEndAction {
+                    try { wm?.removeView(container) } catch (_: Exception) {}
                 }.start()
             } catch (_: Exception) {}
+        }
+    }
+
+    private fun stopListeningOnly() {
+        listeningSession.set(false)
+        commitRunnable?.let { mainHandler.removeCallbacks(it) }
+        commitRunnable = null
+        voiceBuffer.clear()
+        pendingPartialChunk = ""
+        mainHandler.post {
+            try { speechRecognizer?.cancel() } catch (_: Exception) {}
+            btnMic?.text = if (running.get()) "🎤 Yönlendir" else "🎤 Konuş"
+            btnStop?.visibility = if (running.get()) View.VISIBLE else View.GONE
         }
     }
 
     fun stopTask() {
         stopFlag.set(true)
         running.set(false)
+        steeringQueue.clear()
+        pendingSteeringWake = false
+        clearAllAnnotations()
         listeningSession.set(false)
         synchronized(uiEventMonitor) { uiEventMonitor.notifyAll() }
         cancelPendingConfirm()
@@ -1297,12 +1430,15 @@ class OzayAccessibilityService : AccessibilityService() {
     }
 
     private fun startVoiceCommand() {
-        if (running.get()) {
-            stopTask()
-            return
-        }
         if (listeningSession.get()) {
-            if (voiceBuffer.isNotBlank() || pendingPartialChunk.isNotBlank()) commitVoiceBuffer() else stopTask()
+            if (voiceBuffer.isNotBlank() || pendingPartialChunk.isNotBlank()) {
+                commitVoiceBuffer()
+            } else {
+                stopListeningOnly()
+                if (!running.get()) {
+                    setStatus("Özay Skydive v${BuildConfig.VERSION_NAME} Hazır", "#34D399")
+                }
+            }
             return
         }
         mainHandler.post {
@@ -1318,7 +1454,7 @@ class OzayAccessibilityService : AccessibilityService() {
             listeningSession.set(true)
             btnMic?.text = "➤ Gönder"
             btnStop?.visibility = View.VISIBLE
-            setStatus("🎤 Dinliyorum...", "#34D399")
+            setStatus(if (running.get()) "🎤 Yönlendirme dinleniyor..." else "🎤 Dinliyorum...", "#34D399")
             listenNextChunk()
         }
     }
@@ -1342,7 +1478,7 @@ class OzayAccessibilityService : AccessibilityService() {
         commitRunnable = null
         mainHandler.post {
             speechRecognizer?.cancel()
-            btnMic?.text = "🎤 Konuş"
+            btnMic?.text = if (running.get()) "🎤 Yönlendir" else "🎤 Konuş"
             val tail = pendingPartialChunk.trim()
             pendingPartialChunk = ""
             if (tail.isNotEmpty() && !voiceBuffer.toString().trim().endsWith(tail, ignoreCase = true)) {
@@ -1353,9 +1489,11 @@ class OzayAccessibilityService : AccessibilityService() {
             val cmd = TurkishText.fixSpeechTypos(resolved)
             voiceBuffer.clear()
             if (cmd.isNotEmpty()) {
-                setStatus(if (cmd.length > 140) "⚡ …${cmd.takeLast(130)}" else "⚡ $cmd", "#38BDF8")
-                runGoal(cmd)
-            } else {
+                if (!running.get()) {
+                    setStatus(if (cmd.length > 140) "⚡ …${cmd.takeLast(130)}" else "⚡ $cmd", "#38BDF8")
+                }
+                enqueueOrRunGoal(cmd)
+            } else if (!running.get()) {
                 btnStop?.visibility = View.GONE
                 setStatus("Özay Skydive v${BuildConfig.VERSION_NAME} Hazır", "#34D399")
             }
@@ -2180,12 +2318,335 @@ class OzayAccessibilityService : AccessibilityService() {
         return SomObservation(pkg, sw, sh, nodes, passiveTexts, summary, hash)
     }
 
+    private data class RenderedAnnotation(
+        val shape: String,
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float,
+        val cx: Float,
+        val cy: Float,
+        val x2: Float,
+        val y2: Float,
+        val radiusPx: Float,
+        val label: String,
+        val strokeColor: Int,
+        val textColor: Int,
+        val bgColor: Int
+    )
+
+    private fun safeParseColor(hex: String, fallback: Int): Int = try {
+        Color.parseColor(hex)
+    } catch (_: Exception) {
+        fallback
+    }
+
+    private inner class SkydiveAnnotationView(ctx: android.content.Context) : View(ctx) {
+        private var items: List<RenderedAnnotation> = emptyList()
+
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.parseColor("#B3050811")
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, 13.5f, resources.displayMetrics
+            )
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+
+        fun setAnnotations(newItems: List<RenderedAnnotation>) {
+            items = newItems
+            invalidate()
+        }
+
+        fun clear() {
+            items = emptyList()
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat().coerceAtLeast(100f)
+            val h = height.toFloat().coerceAtLeast(100f)
+            val pad = dp(12).toFloat()
+            val maxCardW = dp(250).coerceAtMost((w - pad * 2).toInt()).coerceAtLeast(dp(120))
+            val cardPadH = dp(12).toFloat()
+            val cardPadV = dp(8).toFloat()
+
+            for (item in items) {
+                val baseRgb = item.strokeColor and 0x00FFFFFF
+                when (item.shape) {
+                    "highlight" -> {
+                        val r = RectF(
+                            (item.left - dp(4)).coerceAtLeast(2f),
+                            (item.top - dp(4)).coerceAtLeast(2f),
+                            (item.right + dp(4)).coerceAtMost(w - 2f),
+                            (item.bottom + dp(4)).coerceAtMost(h - 2f)
+                        )
+                        fillPaint.color = (0x38 shl 24) or baseRgb
+                        canvas.drawRoundRect(r, dp(12).toFloat(), dp(12).toFloat(), fillPaint)
+                        outlinePaint.strokeWidth = dp(5).toFloat()
+                        canvas.drawRoundRect(r, dp(12).toFloat(), dp(12).toFloat(), outlinePaint)
+                        strokePaint.color = item.strokeColor
+                        strokePaint.strokeWidth = dp(3).toFloat()
+                        canvas.drawRoundRect(r, dp(12).toFloat(), dp(12).toFloat(), strokePaint)
+                    }
+                    "arrow" -> {
+                        val tx = item.cx
+                        val ty = item.cy
+                        val sx: Float
+                        val sy: Float
+                        if (item.x2 >= 0f && item.y2 >= 0f) {
+                            sx = item.x2
+                            sy = item.y2
+                        } else {
+                            val offset = dp(96).toFloat()
+                            sx = (if (tx > w * 0.5f) tx - offset else tx + offset).coerceIn(pad, w - pad)
+                            sy = (if (ty > h * 0.35f) ty - offset else ty + offset).coerceIn(pad * 3, h - pad * 3)
+                        }
+                        val dx = tx - sx
+                        val dy = ty - sy
+                        val angle = atan2(dy.toDouble(), dx.toDouble())
+                        val headLen = dp(18).toFloat()
+                        val endX = if (hypot(dx.toDouble(), dy.toDouble()) > headLen) {
+                            tx - (cos(angle) * dp(6)).toFloat()
+                        } else tx
+                        val endY = if (hypot(dx.toDouble(), dy.toDouble()) > headLen) {
+                            ty - (sin(angle) * dp(6)).toFloat()
+                        } else ty
+
+                        outlinePaint.strokeWidth = dp(7).toFloat()
+                        canvas.drawLine(sx, sy, endX, endY, outlinePaint)
+                        strokePaint.color = item.strokeColor
+                        strokePaint.strokeWidth = dp(4).toFloat()
+                        canvas.drawLine(sx, sy, endX, endY, strokePaint)
+
+                        val wingAngle = 0.52
+                        val p1x = tx - (headLen * cos(angle - wingAngle)).toFloat()
+                        val p1y = ty - (headLen * sin(angle - wingAngle)).toFloat()
+                        val p2x = tx - (headLen * cos(angle + wingAngle)).toFloat()
+                        val p2y = ty - (headLen * sin(angle + wingAngle)).toFloat()
+                        val arrowPath = Path().apply {
+                            moveTo(tx, ty)
+                            lineTo(p1x, p1y)
+                            lineTo(p2x, p2y)
+                            close()
+                        }
+                        outlinePaint.strokeWidth = dp(2).toFloat()
+                        canvas.drawPath(arrowPath, outlinePaint)
+                        fillPaint.color = item.strokeColor
+                        canvas.drawPath(arrowPath, fillPaint)
+
+                        strokePaint.color = (0x88 shl 24) or baseRgb
+                        strokePaint.strokeWidth = dp(2).toFloat()
+                        canvas.drawCircle(tx, ty, dp(14).toFloat(), strokePaint)
+                    }
+                    "circle" -> {
+                        val halfW = ((item.right - item.left) / 2f).coerceAtLeast(item.radiusPx)
+                        val halfH = ((item.bottom - item.top) / 2f).coerceAtLeast(item.radiusPx * 0.8f)
+                        val oval = RectF(
+                            (item.cx - halfW - dp(6)).coerceAtLeast(4f),
+                            (item.cy - halfH - dp(6)).coerceAtLeast(4f),
+                            (item.cx + halfW + dp(6)).coerceAtMost(w - 4f),
+                            (item.cy + halfH + dp(6)).coerceAtMost(h - 4f)
+                        )
+                        val glow = RectF(oval.left - dp(4), oval.top - dp(4), oval.right + dp(4), oval.bottom + dp(4))
+                        strokePaint.color = (0x4D shl 24) or baseRgb
+                        strokePaint.strokeWidth = dp(7).toFloat()
+                        canvas.drawOval(glow, strokePaint)
+                        outlinePaint.strokeWidth = dp(5).toFloat()
+                        canvas.drawOval(oval, outlinePaint)
+                        strokePaint.color = item.strokeColor
+                        strokePaint.strokeWidth = 3.5f * resources.displayMetrics.density
+                        canvas.drawOval(oval, strokePaint)
+                        fillPaint.color = item.strokeColor
+                        canvas.drawCircle(oval.right - dp(4), oval.top + dp(4), dp(4).toFloat(), fillPaint)
+                    }
+                }
+
+                if (item.label.isNotBlank()) {
+                    textPaint.color = item.textColor
+                    val innerMaxW = (maxCardW - cardPadH * 2).toInt().coerceAtLeast(dp(60))
+                    val layout = StaticLayout.Builder
+                        .obtain(item.label, 0, item.label.length, textPaint, innerMaxW)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setLineSpacing(dp(2).toFloat(), 1f)
+                        .setIncludePad(false)
+                        .build()
+                    var maxLineW = 0f
+                    for (i in 0 until layout.lineCount) {
+                        val lw = layout.getLineWidth(i)
+                        if (lw > maxLineW) maxLineW = lw
+                    }
+                    val cardW = (maxLineW + cardPadH * 2).coerceIn(dp(68).toFloat(), maxCardW.toFloat())
+                    val cardH = layout.height + cardPadV * 2
+                    val cardLeft = (item.cx - cardW / 2f).coerceIn(pad, (w - cardW - pad).coerceAtLeast(pad))
+                    val anchorTop = if (item.shape == "callout") item.cy - cardH / 2f else item.top - cardH - dp(16)
+                    val cardTop = if (item.shape != "callout" && item.top < dp(130)) {
+                        (item.bottom + dp(16)).coerceAtMost((h - cardH - pad).coerceAtLeast(pad))
+                    } else {
+                        anchorTop.coerceIn(dp(36).toFloat(), (h - cardH - pad).coerceAtLeast(dp(36).toFloat()))
+                    }
+                    val cardRect = RectF(cardLeft, cardTop, cardLeft + cardW, cardTop + cardH)
+                    fillPaint.color = item.bgColor
+                    canvas.drawRoundRect(cardRect, dp(14).toFloat(), dp(14).toFloat(), fillPaint)
+                    strokePaint.color = item.strokeColor
+                    strokePaint.strokeWidth = 1.5f * resources.displayMetrics.density
+                    canvas.drawRoundRect(cardRect, dp(14).toFloat(), dp(14).toFloat(), strokePaint)
+
+                    canvas.save()
+                    canvas.translate(cardRect.left + cardPadH, cardRect.top + cardPadV)
+                    layout.draw(canvas)
+                    canvas.restore()
+                }
+            }
+        }
+    }
+
+    private fun ensureAnnotationOverlay(): SkydiveAnnotationView? {
+        if (!Settings.canDrawOverlays(this)) return null
+        annotationOverlayView?.let { return it }
+        val view = SkydiveAnnotationView(this)
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+        }
+        return try {
+            wm?.addView(view, lp)
+            annotationOverlayView = view
+            view
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun showScreenAnnotations(rawList: List<ScreenAnnotation>, obs: SomObservation) {
+        if (rawList.isEmpty()) return
+        val sw = obs.screenWidth.coerceAtLeast(2)
+        val sh = obs.screenHeight.coerceAtLeast(2)
+        val resolved = rawList.map { ann ->
+            val node = if (ann.targetId > 0) obs.nodes.firstOrNull { it.id == ann.targetId } else null
+            val defaultRad = (minOf(sw, sh) * (ann.radius.toFloat() / 1000f)).coerceIn(dp(24).toFloat(), dp(160).toFloat())
+            val l: Float
+            val t: Float
+            val r: Float
+            val b: Float
+            val cx: Float
+            val cy: Float
+            if (node != null) {
+                l = node.left.toFloat()
+                t = node.top.toFloat()
+                r = node.right.toFloat()
+                b = node.bottom.toFloat()
+                cx = node.centerX.toFloat()
+                cy = node.centerY.toFloat()
+            } else {
+                cx = NormalizedCoords.toPixelX(ann.x, sw).toFloat()
+                cy = NormalizedCoords.toPixelY(ann.y, sh).toFloat()
+                l = (cx - defaultRad).coerceAtLeast(0f)
+                t = (cy - defaultRad).coerceAtLeast(0f)
+                r = (cx + defaultRad).coerceAtMost(sw.toFloat())
+                b = (cy + defaultRad).coerceAtMost(sh.toFloat())
+            }
+            val x2Px = if (ann.x2 in 0..1000) NormalizedCoords.toPixelX(ann.x2, sw).toFloat() else -1f
+            val y2Px = if (ann.y2 in 0..1000) NormalizedCoords.toPixelY(ann.y2, sh).toFloat() else -1f
+            RenderedAnnotation(
+                shape = ann.shape,
+                left = l,
+                top = t,
+                right = r,
+                bottom = b,
+                cx = cx,
+                cy = cy,
+                x2 = x2Px,
+                y2 = y2Px,
+                radiusPx = defaultRad,
+                label = ann.label,
+                strokeColor = safeParseColor(ann.strokeColorHex, Color.parseColor("#38BDF8")),
+                textColor = safeParseColor(ann.textColorHex, Color.parseColor("#F8FAFC")),
+                bgColor = safeParseColor(ann.bgColorHex, Color.parseColor("#EB0F172A"))
+            )
+        }
+        val dismissMs = rawList.maxOfOrNull { it.autoDismissMs } ?: 15000L
+        activeAnnotationsCount = resolved.size
+        mainHandler.post {
+            val view = ensureAnnotationOverlay() ?: return@post
+            view.setAnnotations(resolved)
+            view.visibility = View.VISIBLE
+            btnClearAnnot?.visibility = View.VISIBLE
+            annotationAutoDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+            val r = Runnable { clearAllAnnotations() }
+            annotationAutoDismissRunnable = r
+            mainHandler.postDelayed(r, dismissMs)
+        }
+    }
+
+    private fun clearAllAnnotations() {
+        activeAnnotationsCount = 0
+        mainHandler.post {
+            annotationAutoDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+            annotationAutoDismissRunnable = null
+            annotationOverlayView?.clear()
+            annotationOverlayView?.visibility = View.GONE
+            btnClearAnnot?.visibility = View.GONE
+        }
+    }
+
+    private fun purgeExpiredCachedShots(maxAgeMs: Long) {
+        try {
+            val dir = File(cacheDir, "skydive_shots")
+            if (!dir.exists()) return
+            val now = System.currentTimeMillis()
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile && (maxAgeMs <= 0L || now - file.lastModified() >= maxAgeMs)) {
+                    file.delete()
+                }
+            }
+            if (maxAgeMs <= 0L || !AgentState.hasSavedScreenshot()) {
+                AgentState.clearScreenshot()
+            }
+        } catch (_: Exception) {}
+    }
+
+    @Volatile
+    private var savedAnnotVisibleForShot = false
+
     private fun setOverlayVisibilitySync(visible: Boolean) {
-        val v = overlayView ?: return
+        val v = overlayView
+        val av = annotationOverlayView
+        if (v == null && av == null) return
         val latch = CountDownLatch(1)
         mainHandler.post {
             try {
-                v.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+                if (!visible) {
+                    savedAnnotVisibleForShot = av != null && av.visibility == View.VISIBLE
+                    v?.visibility = View.INVISIBLE
+                    if (savedAnnotVisibleForShot) av?.visibility = View.INVISIBLE
+                } else {
+                    v?.visibility = View.VISIBLE
+                    if (savedAnnotVisibleForShot) {
+                        av?.visibility = View.VISIBLE
+                        savedAnnotVisibleForShot = false
+                    }
+                }
             } catch (_: Exception) {}
             latch.countDown()
         }
@@ -2201,7 +2662,7 @@ class OzayAccessibilityService : AccessibilityService() {
             return ScreenshotCaptureResult(null, "noapi", isSecureBlack = false, failureCode = -1)
         }
 
-        val wasVisible = overlayView?.visibility == View.VISIBLE
+        val wasVisible = overlayView?.visibility == View.VISIBLE || annotationOverlayView?.visibility == View.VISIBLE
         if (wasVisible) {
             setOverlayVisibilitySync(false)
             try { Thread.sleep(55L) } catch (_: InterruptedException) {}
@@ -2397,6 +2858,7 @@ class OzayAccessibilityService : AccessibilityService() {
 
         while (!stopFlag.get()) {
             val now = SystemClock.elapsedRealtime()
+            if (pendingSteeringWake && now >= actionStartMs + 250L) return
             if (lastWindowChangeMs > actionStartMs) {
                 sawWindowEvent = true
                 sawAnyEvent = true
@@ -2412,14 +2874,14 @@ class OzayAccessibilityService : AccessibilityService() {
             }
         }
 
-        if (stopFlag.get()) return
+        if (stopFlag.get() || pendingSteeringWake) return
         val extraSettleMs = when {
             sawWindowEvent -> 750L
             sawAnyEvent -> 600L
             else -> 250L
         }
         val settleUntil = (SystemClock.elapsedRealtime() + extraSettleMs).coerceAtMost(deadline)
-        while (!stopFlag.get() && SystemClock.elapsedRealtime() < settleUntil) {
+        while (!stopFlag.get() && !pendingSteeringWake && SystemClock.elapsedRealtime() < settleUntil) {
             val remaining = (settleUntil - SystemClock.elapsedRealtime()).coerceIn(1L, 80L)
             synchronized(uiEventMonitor) {
                 try { uiEventMonitor.wait(remaining) } catch (_: InterruptedException) {}
@@ -2435,10 +2897,11 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun performTap(x: Int, y: Int, durationMs: Long = 55L) {
+    private fun performTap(x: Int, y: Int, durationMs: Long = -1L) {
+        val resolvedMs = if (durationMs > 0L) durationMs else GeminiAgentClient.getActionSpeed(this).tapDurationMs
         showTapRipple(x, y)
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
+        val stroke = GestureDescription.StrokeDescription(path, 0, resolvedMs)
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
@@ -2455,12 +2918,13 @@ class OzayAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun performCustomSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long = 260L) {
+    private fun performCustomSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long = -1L) {
+        val resolvedMs = if (durationMs > 0L) durationMs else GeminiAgentClient.getActionSpeed(this).swipeDurationMs
         val path = Path().apply {
             moveTo(x1.toFloat(), y1.toFloat())
             lineTo(x2.toFloat(), y2.toFloat())
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, resolvedMs)
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
@@ -2474,7 +2938,7 @@ class OzayAccessibilityService : AccessibilityService() {
             "left" -> listOf(w * 0.82f, h * 0.5f, w * 0.18f, h * 0.5f)
             else -> listOf(w * 0.18f, h * 0.5f, w * 0.82f, h * 0.5f)
         }
-        performCustomSwipe(x1.toInt(), y1.toInt(), x2.toInt(), y2.toInt(), 240L)
+        performCustomSwipe(x1.toInt(), y1.toInt(), x2.toInt(), y2.toInt())
     }
 
     private data class TextWriteOutcome(
@@ -3514,6 +3978,8 @@ class OzayAccessibilityService : AccessibilityService() {
         "set_timer" -> "Sayaç kuruluyor..."
         "capture_shot" -> "Ekran görüntüsü hafızaya kaydediliyor..."
         "share_last_shot" -> "Ekran görüntüsü paylaşılıyor..."
+        "annotate_screen" -> "Ekranda işaretleniyor..."
+        "clear_annotations" -> "Çizimler temizleniyor..."
         "save_screenshot" -> "Ekran görüntüsü alınıyor..."
         "lock_screen" -> "Ekran kilitleniyor..."
         "whatsapp_send" -> "WhatsApp hazırlanıyor..."
@@ -3531,15 +3997,35 @@ class OzayAccessibilityService : AccessibilityService() {
     private fun runGoal(goal: String) {
         if (running.getAndSet(true)) return
         stopFlag.set(false)
+        steeringQueue.clear()
+        pendingSteeringWake = false
         setRunningUi(true)
 
         worker.execute {
             val completedSteps = mutableListOf<String>()
+            val steeringInstructions = mutableListOf<String>()
             var currentPlan: List<String> = emptyList()
             val loopGuard = LoopGuard()
             var lastActionDesc = ""
             var pendingExtraWarning: String? = null
             var pendingShareConfirmContext = ""
+            var effectiveMaxSteps = MAX_AGENT_STEPS
+
+            fun drainSteering(stepNum: Int) {
+                var added = false
+                while (true) {
+                    val next = steeringQueue.poll() ?: break
+                    steeringInstructions.add(next)
+                    completedSteps.add("Adım $stepNum: kullanıcı canlı yönlendirme ekledi -> '$next'")
+                    added = true
+                }
+                if (added) {
+                    pendingSteeringWake = false
+                    loopGuard.resetOnUserSteering()
+                    effectiveMaxSteps = (effectiveMaxSteps + 4).coerceAtMost(28)
+                }
+            }
+
             try {
                 val cleanGoal = TurkishText.fixSpeechTypos(TurkishText.resolveSelfCorrection(goal))
                 if (cleanGoal != goal) {
@@ -3547,11 +4033,12 @@ class OzayAccessibilityService : AccessibilityService() {
                 }
                 if (tryInstantLocalCommand(cleanGoal)) return@execute
 
-                for (step in 1..MAX_AGENT_STEPS) {
-                    if (stopFlag.get()) break
+                var step = 1
+                while (step <= effectiveMaxSteps && !stopFlag.get()) {
+                    drainSteering(step)
 
                     // 1. OBSERVE: fresh UI tree + fresh 720p SoM screenshot every step
-                    setStatus("Adım $step/$MAX_AGENT_STEPS · Ekran inceleniyor...", "#A78BFA")
+                    setStatus("Adım $step/$effectiveMaxSteps · Ekran inceleniyor...", "#A78BFA")
                     val obs = collectSomObservation()
                     val shot = captureSomScreenshot(obs.nodes, obs.screenWidth, obs.screenHeight)
 
@@ -3559,7 +4046,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         "FLAG_SECURE korumalı ekran — görüntü alınamadı, sadece UI düğüm listesini kullan."
                     } else null
                     if (shot.isSecureBlack) {
-                        setStatus("Adım $step/$MAX_AGENT_STEPS · 🔒 Güvenli ekran", "#FBBF24")
+                        setStatus("Adım $step/$effectiveMaxSteps · 🔒 Güvenli ekran", "#FBBF24")
                         if (obs.nodes.isEmpty() && obs.passiveTexts.isEmpty()) {
                             setStatus("🔒 Güvenli ekran nedeniyle okunamıyor", "#F59E0B")
                             break
@@ -3572,12 +4059,14 @@ class OzayAccessibilityService : AccessibilityService() {
 
                     val screenInfo = "${obs.screenWidth}x${obs.screenHeight} paket=${obs.activePackage} (koordinatlar 0..1000 normalize)"
 
-                    // 2. THINK & PLAN: Ask Gemini with full original goal, plan, memory, screenshot status, SoM image + UI tree
+                    drainSteering(step)
+
+                    // 2. THINK & PLAN: Ask Gemini with full original goal, live steering, plan, memory, screenshot status, SoM image + UI tree
                     val act = GeminiAgentClient.requestNextAction(
                         ctx = this,
                         goal = cleanGoal,
                         step = step,
-                        maxSteps = MAX_AGENT_STEPS,
+                        maxSteps = effectiveMaxSteps,
                         screenInfo = screenInfo,
                         uiSummary = obs.uiSummaryText,
                         currentPlan = currentPlan,
@@ -3585,11 +4074,13 @@ class OzayAccessibilityService : AccessibilityService() {
                         hasSavedScreenshot = AgentState.hasSavedScreenshot(),
                         savedScreenshotPackage = AgentState.lastScreenshotPackage,
                         screenshotBase64 = shot.base64,
+                        steeringInstructions = steeringInstructions,
+                        activeAnnotationsCount = activeAnnotationsCount,
                         loopWarning = loopWarning,
                         secureScreenWarning = secureWarning,
                         extraWarning = pendingExtraWarning,
                         shouldAbort = { stopFlag.get() },
-                        onRetryStatus = { msg -> setStatus("Adım $step/$MAX_AGENT_STEPS · $msg", "#FBBF24") }
+                        onRetryStatus = { msg -> setStatus("Adım $step/$effectiveMaxSteps · $msg", "#FBBF24") }
                     )
                     pendingExtraWarning = null
 
@@ -3602,6 +4093,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         completedSteps.add("Adım $step: ${act.action} engellendi (ekran görüntüsü zaten hafızada: last_shot.jpg)")
                         pendingExtraWarning = "UYARI: Ekran görüntüsü az önce zaten çekilip hafızaya kaydedildi (last_shot.jpg) ve ekran değişmedi. Tekrar capture_shot/save_screenshot çağırma; doğrudan sıradaki share_last_shot veya tıklama adımına geç!"
                         sleepInterruptible(150L)
+                        step++
                         continue
                     }
 
@@ -3613,6 +4105,7 @@ class OzayAccessibilityService : AccessibilityService() {
                             break
                         }
                         pendingExtraWarning = "UYARI: Aynı aksiyon üst üste ekranı değiştirmedi ve engellendi. Farklı buton, koordinat, kaydırma veya geri tuşu dene."
+                        step++
                         continue
                     }
                     loopGuard.recordAction(actionSig)
@@ -3620,7 +4113,13 @@ class OzayAccessibilityService : AccessibilityService() {
                     val pillDesc = act.stepLabel.ifBlank { act.speak.ifBlank { buildShortActionDesc(act) } }
                     lastActionDesc = pillDesc
                     if (act.action !in setOf("whatsapp_send", "sms_send", "call_contact", "ask_user")) {
-                        setStatus("Adım $step/$MAX_AGENT_STEPS · $pillDesc", "#38BDF8")
+                        setStatus("Adım $step/$effectiveMaxSteps · $pillDesc", "#38BDF8")
+                    }
+
+                    val speedProfile = GeminiAgentClient.getActionSpeed(this)
+                    if (speedProfile.preActionPauseMs > 0L && act.action !in setOf("done", "ask_user")) {
+                        sleepInterruptible(speedProfile.preActionPauseMs)
+                        if (stopFlag.get()) break
                     }
 
                     fun confirmTap(node: SomNode?, px: Int, py: Int): Boolean {
@@ -3639,7 +4138,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         return ok
                     }
 
-                    // 3. ACT + VERIFY settle timing (700–1500 ms)
+                    // 3. ACT + VERIFY settle timing (scaled by ActionSpeedProfile)
                     val actionStartMs = SystemClock.elapsedRealtime()
                     var minSettleMs = 800L
                     var maxWaitMs = 1300L
@@ -3790,6 +4289,7 @@ class OzayAccessibilityService : AccessibilityService() {
                             sleepInterruptible(act.durationMs.coerceIn(200L, 5000L))
                             completedSteps.add("Adım $step: wait(${act.durationMs}ms)")
                             loopGuard.recordExecutedAction(act.action)
+                            step++
                             continue
                         }
                         "back" -> {
@@ -3842,13 +4342,34 @@ class OzayAccessibilityService : AccessibilityService() {
                             val (ok, msg) = executeCaptureShot(obs.activePackage, saveGallery)
                             completedSteps.add("Adım $step: ${act.action} -> $msg")
                             if (ok) {
-                                setStatus("Adım $step/$MAX_AGENT_STEPS · $msg", "#34D399")
+                                setStatus("Adım $step/$effectiveMaxSteps · $msg", "#34D399")
                             } else {
-                                setStatus("Adım $step/$MAX_AGENT_STEPS · ⚠ $msg", "#FBBF24")
+                                setStatus("Adım $step/$effectiveMaxSteps · ⚠ $msg", "#FBBF24")
                             }
                             loopGuard.recordExecutedAction(act.action)
                             minSettleMs = 700L
                             maxWaitMs = 1000L
+                        }
+                        "annotate_screen" -> {
+                            if (act.annotations.isNotEmpty()) {
+                                val clearFirst = act.annotations.first().clearPrevious
+                                if (clearFirst) clearAllAnnotations()
+                                showScreenAnnotations(act.annotations, obs)
+                                val summaryLabels = act.annotations.mapNotNull { it.label.takeIf(String::isNotBlank) }.joinToString(", ")
+                                completedSteps.add("Adım $step: annotate_screen(${act.annotations.size} çizim${if (summaryLabels.isNotEmpty()) ": '$summaryLabels'" else ""})")
+                            } else {
+                                completedSteps.add("Adım $step: annotate_screen boş liste")
+                            }
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 450L
+                            maxWaitMs = 700L
+                        }
+                        "clear_annotations" -> {
+                            clearAllAnnotations()
+                            completedSteps.add("Adım $step: clear_annotations ok")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 300L
+                            maxWaitMs = 500L
                         }
                         "share_last_shot" -> {
                             val outcome = executeShareLastShot(
@@ -4005,6 +4526,7 @@ class OzayAccessibilityService : AccessibilityService() {
                                 break
                             }
                             completedSteps.add("Adım $step: ask_user('$q') -> kullanıcı yanıtı: '$answer'")
+                            step++
                             continue
                         }
                         "done" -> {
@@ -4021,7 +4543,12 @@ class OzayAccessibilityService : AccessibilityService() {
                         }
                     }
 
-                    waitForScreenToSettle(actionStartMs, minSettleMs, maxWaitMs)
+                    waitForScreenToSettle(
+                        actionStartMs,
+                        speedProfile.scaleMinSettle(minSettleMs),
+                        speedProfile.scaleMaxWait(maxWaitMs)
+                    )
+                    step++
                 }
             } catch (_: AgentAbortedException) {
                 // User stopped the task; preserve "Durduruldu" status
@@ -4035,6 +4562,11 @@ class OzayAccessibilityService : AccessibilityService() {
                 setStatus("⚠ $friendly", "#F59E0B")
             } finally {
                 cancelPendingConfirm()
+                steeringQueue.clear()
+                pendingSteeringWake = false
+                voiceBuffer.clear()
+                pendingPartialChunk = ""
+                purgeExpiredCachedShots(maxAgeMs = 10L * 60L * 1000L)
                 running.set(false)
                 setRunningUi(false)
             }
