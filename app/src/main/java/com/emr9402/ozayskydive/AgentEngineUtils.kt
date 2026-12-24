@@ -81,8 +81,112 @@ data class AgentAction(
     val stepLabel: String = "",
     val caption: String = "",
     val saveToGallery: Boolean = false,
-    val clearFirst: Boolean = false
+    val clearFirst: Boolean = false,
+    val annotations: List<ScreenAnnotation> = emptyList()
 )
+
+enum class ActionSpeedProfile(
+    val key: String,
+    val labelTr: String,
+    val icon: String,
+    val tapDurationMs: Long,
+    val swipeDurationMs: Long,
+    val settleScale: Float,
+    val preActionPauseMs: Long,
+    val rippleDurationMs: Long
+) {
+    SLOW("slow", "Yavaş", "🐢", tapDurationMs = 95L, swipeDurationMs = 420L, settleScale = 1.45f, preActionPauseMs = 300L, rippleDurationMs = 520L),
+    NORMAL("normal", "Normal", "⚖️", tapDurationMs = 55L, swipeDurationMs = 260L, settleScale = 1.00f, preActionPauseMs = 0L, rippleDurationMs = 340L),
+    TURBO("turbo", "Turbo", "🚀", tapDurationMs = 38L, swipeDurationMs = 175L, settleScale = 0.68f, preActionPauseMs = 0L, rippleDurationMs = 240L);
+
+    fun next(): ActionSpeedProfile = when (this) {
+        SLOW -> NORMAL
+        NORMAL -> TURBO
+        TURBO -> SLOW
+    }
+
+    fun scaleMinSettle(baseMs: Long): Long = (baseMs * settleScale).toLong().coerceIn(300L, 2200L)
+    fun scaleMaxWait(baseMs: Long): Long = (baseMs * settleScale).toLong().coerceIn(500L, 2600L)
+
+    companion object {
+        fun fromKey(raw: String?): ActionSpeedProfile {
+            val k = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            return entries.firstOrNull { it.key == k } ?: NORMAL
+        }
+    }
+}
+
+data class ScreenAnnotation(
+    val shape: String = "circle",
+    val targetId: Int = -1,
+    val x: Int = 500,
+    val y: Int = 500,
+    val x2: Int = -1,
+    val y2: Int = -1,
+    val radius: Int = 75,
+    val label: String = "",
+    val strokeColorHex: String = "#38BDF8",
+    val textColorHex: String = "#F8FAFC",
+    val bgColorHex: String = "#EB0F172A",
+    val clearPrevious: Boolean = true,
+    val autoDismissMs: Long = 15000L
+)
+
+object AnnotationColorResolver {
+    private val NAMED_COLORS: Map<String, String> = mapOf(
+        "kirmizi" to "#EF4444", "red" to "#EF4444",
+        "mavi" to "#38BDF8", "blue" to "#38BDF8",
+        "lacivert" to "#1E3A8A", "navy" to "#1E3A8A",
+        "yesil" to "#10B981", "green" to "#10B981",
+        "sari" to "#FACC15", "yellow" to "#FACC15",
+        "turuncu" to "#FB923C", "orange" to "#FB923C",
+        "mor" to "#A855F7", "purple" to "#A855F7", "violet" to "#A855F7",
+        "pembe" to "#EC4899", "pink" to "#EC4899",
+        "beyaz" to "#FFFFFF", "white" to "#FFFFFF",
+        "siyah" to "#090D16", "black" to "#090D16",
+        "turkuaz" to "#06B6D4", "camgobegi" to "#06B6D4", "cyan" to "#06B6D4",
+        "gri" to "#475569", "gray" to "#475569", "grey" to "#475569"
+    )
+
+    private val HEX_CHARS_REGEX = Regex("^[0-9A-Fa-f]+$")
+
+    fun resolveHex(raw: String?, defaultHex: String, defaultAlphaHex: String? = null): String {
+        val cleaned = raw?.trim().orEmpty()
+        if (cleaned.isEmpty()) return defaultHex
+
+        val folded = TurkishText.foldTrWords(cleaned)
+        NAMED_COLORS[folded]?.let { named ->
+            return if (defaultAlphaHex != null && named.length == 7) {
+                "#$defaultAlphaHex${named.substring(1)}"
+            } else {
+                named
+            }
+        }
+
+        val hex = cleaned.removePrefix("#")
+        if (!HEX_CHARS_REGEX.matches(hex)) return defaultHex
+        return when (hex.length) {
+            3 -> {
+                val expanded = "${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}".uppercase(Locale.ROOT)
+                if (defaultAlphaHex != null) "#${defaultAlphaHex.uppercase(Locale.ROOT)}$expanded" else "#$expanded"
+            }
+            6 -> {
+                val up = hex.uppercase(Locale.ROOT)
+                if (defaultAlphaHex != null) "#${defaultAlphaHex.uppercase(Locale.ROOT)}$up" else "#$up"
+            }
+            8 -> "#${hex.uppercase(Locale.ROOT)}"
+            else -> defaultHex
+        }
+    }
+
+    fun normalizeShape(raw: String?): String = when (TurkishText.foldTrWords(raw.orEmpty())) {
+        "circle", "daire", "halka", "yuvarlak" -> "circle"
+        "arrow", "ok", "pointer", "isaret", "isaretci" -> "arrow"
+        "highlight", "vurgu", "kutu", "box", "rect", "kare" -> "highlight"
+        "callout", "balon", "note", "not", "text", "yazi", "metin" -> "callout"
+        else -> "circle"
+    }
+}
 
 object AgentActionParser {
     private fun stripMarkdownFences(raw: String): String {
@@ -252,7 +356,84 @@ object AgentActionParser {
             "type" -> "type_text"
             "double_tap" -> "double_tap_xy"
             "screenshot", "take_screenshot" -> "capture_shot"
+            "annotate", "draw_annotation", "show_guide" -> "annotate_screen"
+            "clear_annotation", "remove_annotations", "clear_overlay" -> "clear_annotations"
             else -> rawAction
+        }
+
+        fun parseSingleAnnotation(primary: JSONObject, fallback: JSONObject): ScreenAnnotation {
+            val rawX2 = optIntVal(primary, fallback, "x2", default = -1)
+            val rawY2 = optIntVal(primary, fallback, "y2", default = -1)
+            val xVal = if (primary.has("x") && !primary.isNull("x") || fallback.has("x") && !fallback.isNull("x")) {
+                optIntVal(primary, fallback, "x", default = 500)
+            } else {
+                optIntVal(primary, fallback, "x1", default = 500)
+            }
+            val yVal = if (primary.has("y") && !primary.isNull("y") || fallback.has("y") && !fallback.isNull("y")) {
+                optIntVal(primary, fallback, "y", default = 500)
+            } else {
+                optIntVal(primary, fallback, "y1", default = 500)
+            }
+            return ScreenAnnotation(
+                shape = AnnotationColorResolver.normalizeShape(optStr(primary, fallback, "shape", "style", "type", default = "circle")),
+                targetId = optIntVal(primary, fallback, "id", "target_id", default = -1),
+                x = xVal.coerceIn(0, 1000),
+                y = yVal.coerceIn(0, 1000),
+                x2 = if (rawX2 in 0..1000) rawX2 else -1,
+                y2 = if (rawY2 in 0..1000) rawY2 else -1,
+                radius = optIntVal(primary, fallback, "radius", default = 75).coerceIn(20, 450),
+                label = optStr(primary, fallback, "label", "text", "note", "message").take(220),
+                strokeColorHex = AnnotationColorResolver.resolveHex(
+                    optStr(primary, fallback, "color", "stroke_color", "border_color"),
+                    "#38BDF8"
+                ),
+                textColorHex = AnnotationColorResolver.resolveHex(
+                    optStr(primary, fallback, "text_color", "textColor"),
+                    "#F8FAFC"
+                ),
+                bgColorHex = AnnotationColorResolver.resolveHex(
+                    optStr(primary, fallback, "bg_color", "background_color", "bgColor"),
+                    "#EB0F172A",
+                    defaultAlphaHex = "EB"
+                ),
+                clearPrevious = optBoolVal(primary, fallback, "clear_previous", "clearPrevious", default = true),
+                autoDismissMs = optLongVal(primary, fallback, "duration_ms", "durationMs", default = 15000L)
+                    .coerceIn(3000L, 45000L)
+            )
+        }
+
+        val parsedAnnotations: List<ScreenAnnotation> = if (actName == "annotate_screen") {
+            val arr = when {
+                params.has("annotations") && !params.isNull("annotations") -> params.optJSONArray("annotations")
+                obj.has("annotations") && !obj.isNull("annotations") -> obj.optJSONArray("annotations")
+                else -> null
+            }
+            if (arr != null && arr.length() > 0) {
+                val list = ArrayList<ScreenAnnotation>()
+                val defaultClearPrev = optBoolVal(params, obj, "clear_previous", "clearPrevious", default = true)
+                val defaultDismiss = optLongVal(params, obj, "duration_ms", "durationMs", default = 15000L)
+                    .coerceIn(3000L, 45000L)
+                for (idx in 0 until arr.length()) {
+                    val item = arr.optJSONObject(idx) ?: continue
+                    val parsed = parseSingleAnnotation(item, JSONObject())
+                    list.add(
+                        parsed.copy(
+                            clearPrevious = if (idx == 0) {
+                                if (item.has("clear_previous") || item.has("clearPrevious")) parsed.clearPrevious else defaultClearPrev
+                            } else {
+                                false
+                            },
+                            autoDismissMs = if (item.has("duration_ms") || item.has("durationMs")) parsed.autoDismissMs else defaultDismiss
+                        )
+                    )
+                    if (list.size >= 8) break
+                }
+                list
+            } else {
+                listOf(parseSingleAnnotation(params, obj))
+            }
+        } else {
+            emptyList()
         }
 
         val rawSetting = optStr(params, obj, "setting", "target").lowercase(Locale.ROOT)
@@ -312,7 +493,8 @@ object AgentActionParser {
             stepLabel = stepLabel,
             caption = rawCaption,
             saveToGallery = optBoolVal(params, obj, "save_to_gallery", "saveToGallery", default = false),
-            clearFirst = optBoolVal(params, obj, "clear_first", "clearFirst", default = false)
+            clearFirst = optBoolVal(params, obj, "clear_first", "clearFirst", default = false),
+            annotations = parsedAnnotations
         )
     }
 
@@ -421,7 +603,8 @@ object LocalShortcutGuard {
     private val CONJUNCTION_BLOCK_TOKENS = setOf(
         "ve", "sonra", "ardindan", "girip", "acip", "cekip", "alip", "bakip",
         "bulup", "secip", "yazip", "gonderip", "at", "gonder", "yolla",
-        "paylas", "veya", "ama", "fakat", "diye"
+        "paylas", "veya", "ama", "fakat", "diye",
+        "goster", "nasil", "nerede", "nereden", "isaretle", "ogret", "anlat", "ciz", "tarif"
     )
 
     private val MULTI_INTENT_TOKENS = CONJUNCTION_BLOCK_TOKENS + setOf(
@@ -667,6 +850,12 @@ class LoopGuard {
         if (normalized in CAPTURE_ACTIONS) {
             lastCaptureScreenSig = currentScreenSig
         }
+    }
+
+    fun resetOnUserSteering() {
+        consecutiveUnchangedSteps = 0
+        sameActionStreak = 0
+        lastActionSig = null
     }
 }
 

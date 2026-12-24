@@ -52,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var badgeAcc: TextView
     private lateinit var badgeVision: TextView
     private lateinit var badgeTts: TextView
+    private lateinit var badgeSpeed: TextView
     private lateinit var tvVisionSub: TextView
     private lateinit var tvVersionSub: TextView
     private lateinit var tvCurrentVersion: TextView
@@ -149,6 +150,7 @@ class MainActivity : AppCompatActivity() {
         badgeAcc = findViewById(R.id.badgeAcc)
         badgeVision = findViewById(R.id.badgeVision)
         badgeTts = findViewById(R.id.badgeTts)
+        badgeSpeed = findViewById(R.id.badgeSpeed)
         tvVisionSub = findViewById(R.id.tvVisionSub)
         tvVersionSub = findViewById(R.id.tvVersionSub)
         tvCurrentVersion = findViewById(R.id.tvCurrentVersion)
@@ -381,6 +383,13 @@ class MainActivity : AppCompatActivity() {
             refreshStatus()
         }
 
+        findViewById<View>(R.id.rowSpeedMode).setOnClickListener {
+            val next = GeminiAgentClient.getActionSpeed(this).next()
+            GeminiAgentClient.setActionSpeed(this, next)
+            OzayAccessibilityService.instance?.syncSpeedToggleUi()
+            refreshStatus()
+        }
+
         findViewById<View>(R.id.btnCheckUpdate).setOnClickListener {
             UpdateChecker.checkForUpdates(this, silent = false) { label, hasUpdate ->
                 applyUpdateBadge(label, hasUpdate)
@@ -499,5 +508,22 @@ class MainActivity : AppCompatActivity() {
 
         val ttsOn = GeminiAgentClient.isTtsEnabled(this)
         setBadge(badgeTts, ttsOn, "Açık", "Sessiz")
+
+        val speed = GeminiAgentClient.getActionSpeed(this)
+        badgeSpeed.text = "${speed.icon} ${speed.labelTr}"
+        when (speed) {
+            ActionSpeedProfile.SLOW -> {
+                badgeSpeed.background = makeBox("#26F59E0B", "#66F59E0B", 999)
+                badgeSpeed.setTextColor(Color.parseColor("#FBBF24"))
+            }
+            ActionSpeedProfile.NORMAL -> {
+                badgeSpeed.background = makeBox("#2638BDF8", "#6638BDF8", 999)
+                badgeSpeed.setTextColor(Color.parseColor("#8AD8FF"))
+            }
+            ActionSpeedProfile.TURBO -> {
+                badgeSpeed.background = makeBox("#26A855F7", "#66A855F7", 999)
+                badgeSpeed.setTextColor(Color.parseColor("#C084FC"))
+            }
+        }
     }
 }

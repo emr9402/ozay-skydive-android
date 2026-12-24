@@ -782,6 +782,107 @@ class SkydiveLogicTest {
         assertFalse(TextInputHelper.isWebOrBrowserContext("com.whatsapp", "android.widget.EditText", false))
         assertFalse(TextInputHelper.isWebOrBrowserContext("com.android.settings", "android.widget.EditText", false))
     }
+
+    @Test
+    fun actionSpeedProfileCyclingAndScaling() {
+        assertEquals(ActionSpeedProfile.SLOW, ActionSpeedProfile.fromKey("slow"))
+        assertEquals(ActionSpeedProfile.NORMAL, ActionSpeedProfile.fromKey("normal"))
+        assertEquals(ActionSpeedProfile.TURBO, ActionSpeedProfile.fromKey("TURBO"))
+        assertEquals(ActionSpeedProfile.NORMAL, ActionSpeedProfile.fromKey("unknown"))
+
+        assertEquals(ActionSpeedProfile.NORMAL, ActionSpeedProfile.SLOW.next())
+        assertEquals(ActionSpeedProfile.TURBO, ActionSpeedProfile.NORMAL.next())
+        assertEquals(ActionSpeedProfile.SLOW, ActionSpeedProfile.TURBO.next())
+
+        assertTrue(ActionSpeedProfile.TURBO.tapDurationMs < ActionSpeedProfile.NORMAL.tapDurationMs)
+        assertTrue(ActionSpeedProfile.NORMAL.tapDurationMs < ActionSpeedProfile.SLOW.tapDurationMs)
+
+        assertTrue(ActionSpeedProfile.TURBO.scaleMinSettle(700L) < ActionSpeedProfile.NORMAL.scaleMinSettle(700L))
+        assertTrue(ActionSpeedProfile.NORMAL.scaleMinSettle(700L) < ActionSpeedProfile.SLOW.scaleMinSettle(700L))
+        assertTrue(ActionSpeedProfile.TURBO.scaleMaxWait(1200L) < ActionSpeedProfile.NORMAL.scaleMaxWait(1200L))
+        assertTrue(ActionSpeedProfile.NORMAL.scaleMaxWait(1200L) < ActionSpeedProfile.SLOW.scaleMaxWait(1200L))
+    }
+
+    @Test
+    fun annotationColorResolverHandlesHexAndTurkishColorNames() {
+        assertEquals("#FACC15", AnnotationColorResolver.resolveHex("sarı", "#FFFFFF"))
+        assertEquals("#EF4444", AnnotationColorResolver.resolveHex("kırmızı", "#FFFFFF"))
+        assertEquals("#EB090D16", AnnotationColorResolver.resolveHex("siyah", "#EB0F172A", defaultAlphaHex = "EB"))
+        assertEquals("#00FF88", AnnotationColorResolver.resolveHex("#0f8", "#FFFFFF"))
+        assertEquals("#ABCDEF", AnnotationColorResolver.resolveHex("gecersiz-renk", "#ABCDEF"))
+
+        assertEquals("arrow", AnnotationColorResolver.normalizeShape("ok"))
+        assertEquals("callout", AnnotationColorResolver.normalizeShape("balon"))
+        assertEquals("highlight", AnnotationColorResolver.normalizeShape("vurgu"))
+        assertEquals("circle", AnnotationColorResolver.normalizeShape("halka"))
+        assertEquals("circle", AnnotationColorResolver.normalizeShape("unknown"))
+    }
+
+    @Test
+    fun agentActionParserParsesAnnotateScreenAndClearAnnotations() {
+        val single = AgentActionParser.parseStrict(
+            """{"plan":["Göster"],"thought":"Hedef bulundu","step_label":"İşaretleniyor","action":"annotate_screen","params":{"shape":"ok","x":400,"y":600,"x2":500,"y2":500,"label":"Buraya dokun","color":"sarı","text_color":"siyah","bg_color":"beyaz","clear_previous":true,"duration_ms":12000}}"""
+        )
+        assertEquals("annotate_screen", single.action)
+        assertEquals(1, single.annotations.size)
+        assertEquals("arrow", single.annotations[0].shape)
+        assertEquals(400, single.annotations[0].x)
+        assertEquals(600, single.annotations[0].y)
+        assertEquals(500, single.annotations[0].x2)
+        assertEquals(500, single.annotations[0].y2)
+        assertEquals("Buraya dokun", single.annotations[0].label)
+        assertEquals("#FACC15", single.annotations[0].strokeColorHex)
+        assertEquals("#090D16", single.annotations[0].textColorHex)
+        assertEquals("#EBFFFFFF", single.annotations[0].bgColorHex)
+        assertTrue(single.annotations[0].clearPrevious)
+        assertEquals(12000L, single.annotations[0].autoDismissMs)
+
+        val multi = AgentActionParser.parseStrict(
+            """{"action":"annotate_screen","params":{"clear_previous":true,"annotations":[{"shape":"circle","id":4,"label":"İlk"},{"shape":"callout","x":300,"y":700,"label":"İkinci"}]}}"""
+        )
+        assertEquals("annotate_screen", multi.action)
+        assertEquals(2, multi.annotations.size)
+        assertTrue(multi.annotations[0].clearPrevious)
+        assertFalse(multi.annotations[1].clearPrevious)
+        assertEquals(4, multi.annotations[0].targetId)
+        assertEquals("callout", multi.annotations[1].shape)
+
+        assertEquals("clear_annotations", AgentActionParser.parseStrict("""{"action":"clear_overlay"}""").action)
+        assertEquals("clear_annotations", AgentActionParser.parseStrict("""{"action":"clear_annotations"}""").action)
+    }
+
+    @Test
+    fun localShortcutGuardRoutesTutorialQueriesToPlanner() {
+        val okCmd = "WhatsApp aç"
+        assertTrue(LocalShortcutGuard.canUseOpenAppShortcut(okCmd, TurkishText.foldTrWords(okCmd)))
+
+        val tutorial1 = "WhatsApp nasıl açılır göster"
+        assertFalse(LocalShortcutGuard.canUseOpenAppShortcut(tutorial1, TurkishText.foldTrWords(tutorial1)))
+        assertFalse(LocalShortcutGuard.isShortSingleCommand(tutorial1, TurkishText.foldTrWords(tutorial1)))
+
+        val tutorial2 = "Ayarlar nerede bana göster"
+        assertFalse(LocalShortcutGuard.canUseOpenAppShortcut(tutorial2, TurkishText.foldTrWords(tutorial2)))
+
+        val tutorial3 = "Wi-Fi nereden kapatılır öğret"
+        assertFalse(LocalShortcutGuard.canUseOpenAppShortcut(tutorial3, TurkishText.foldTrWords(tutorial3)))
+    }
+
+    @Test
+    fun loopGuardResetsStreakOnMidTaskSteering() {
+        val guard = LoopGuard()
+        assertEquals(0, guard.observeScreen("sigSame"))
+        guard.recordAction("tap_id:9")
+        assertEquals(1, guard.observeScreen("sigSame"))
+        guard.recordAction("tap_id:9")
+        assertEquals(2, guard.observeScreen("sigSame"))
+        assertTrue(guard.buildStuckWarning("tap_id(9)") != null)
+        assertTrue(guard.shouldBlockRepeatedAction("tap_id:9"))
+
+        guard.resetOnUserSteering()
+        assertEquals(0, guard.unchangedCount)
+        assertEquals(null, guard.buildStuckWarning("tap_id(9)"))
+        assertFalse(guard.shouldBlockRepeatedAction("tap_id:9"))
+    }
 }
 
 
