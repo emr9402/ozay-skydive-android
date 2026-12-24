@@ -80,7 +80,8 @@ data class AgentAction(
     val thought: String = "",
     val stepLabel: String = "",
     val caption: String = "",
-    val saveToGallery: Boolean = false
+    val saveToGallery: Boolean = false,
+    val clearFirst: Boolean = false
 )
 
 object AgentActionParser {
@@ -310,7 +311,8 @@ object AgentActionParser {
             thought = thought,
             stepLabel = stepLabel,
             caption = rawCaption,
-            saveToGallery = optBoolVal(params, obj, "save_to_gallery", "saveToGallery", default = false)
+            saveToGallery = optBoolVal(params, obj, "save_to_gallery", "saveToGallery", default = false),
+            clearFirst = optBoolVal(params, obj, "clear_first", "clearFirst", default = false)
         )
     }
 
@@ -758,3 +760,166 @@ object SensitiveActionGuard {
         return null
     }
 }
+
+data class EditableCandidateInfo(
+    val index: Int,
+    val viewId: String,
+    val className: String,
+    val isEditable: Boolean,
+    val isFocused: Boolean,
+    val isVisibleToUser: Boolean,
+    val isEnabled: Boolean,
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int
+)
+
+object TextInputHelper {
+    val PRIORITY_INPUT_IDS = listOf(
+        "search_src_text",
+        "search_input",
+        "search_bar",
+        "url_bar",
+        "search_box_text",
+        "entry",
+        "input"
+    )
+
+    private val SECONDARY_INPUT_IDS = listOf(
+        "search_edit",
+        "omnibox",
+        "query",
+        "composer",
+        "message_input",
+        "search_plate"
+    )
+
+    private val BROWSER_PACKAGES = setOf(
+        "com.android.chrome",
+        "com.chrome.beta",
+        "com.chrome.dev",
+        "com.chrome.canary",
+        "com.sec.android.app.sbrowser",
+        "org.mozilla.firefox",
+        "com.microsoft.emmx",
+        "com.brave.browser",
+        "com.opera.browser",
+        "com.opera.mini.native",
+        "com.duckduckgo.mobile.android"
+    )
+
+    fun isTextInputClass(className: String): Boolean {
+        val lower = className.lowercase(Locale.ROOT)
+        return lower.contains("edittext") || lower.contains("autocompletetextview")
+    }
+
+    fun isEditableOrTextInput(isEditable: Boolean, className: String): Boolean =
+        isEditable || isTextInputClass(className)
+
+    fun isPriorityInputViewId(viewId: String): Boolean {
+        val lower = viewId.lowercase(Locale.ROOT)
+        return PRIORITY_INPUT_IDS.any { lower.contains(it) }
+    }
+
+    fun isNativeBrowserBarId(viewId: String): Boolean {
+        val lower = viewId.lowercase(Locale.ROOT)
+        return lower.contains("url_bar") || lower.contains("omnibox") || lower.contains("search_box_text")
+    }
+
+    fun isWebOrBrowserContext(
+        activePackage: String,
+        nodeClassName: String,
+        hasWebViewAncestor: Boolean
+    ): Boolean =
+        hasWebViewAncestor ||
+            nodeClassName.contains("WebView", ignoreCase = true) ||
+            activePackage.lowercase(Locale.ROOT).trim() in BROWSER_PACKAGES
+
+    fun didTextWriteSucceed(
+        expectedText: String,
+        actualText: String?,
+        isHintShowing: Boolean,
+        hintText: String?
+    ): Boolean {
+        if (expectedText.isEmpty()) {
+            return actualText.isNullOrEmpty() || isHintShowing
+        }
+        if (isHintShowing) return false
+        val actual = actualText?.trim().orEmpty()
+        if (actual.isEmpty()) return false
+        val expected = expectedText.trim()
+        val hint = hintText?.trim().orEmpty()
+        if (hint.isNotEmpty() && actual.equals(hint, ignoreCase = true) && !expected.equals(hint, ignoreCase = true)) {
+            return false
+        }
+        return actual == expected || actual.contains(expected, ignoreCase = true)
+    }
+
+    private fun areaOf(c: EditableCandidateInfo): Long =
+        (c.right - c.left).toLong() * (c.bottom - c.top).toLong()
+
+    fun selectBestEditableIndex(
+        candidates: List<EditableCandidateInfo>,
+        targetX: Int?,
+        targetY: Int?
+    ): Int {
+        val valid = candidates.filter {
+            it.isEnabled &&
+                it.right > it.left &&
+                it.bottom > it.top &&
+                isEditableOrTextInput(it.isEditable, it.className)
+        }
+        if (valid.isEmpty()) return -1
+
+        val visible = valid.filter { it.isVisibleToUser }
+        if (visible.isNotEmpty()) {
+            if (targetX != null && targetY != null && visible.none { it.isFocused }) {
+                val tappedNonBar = visible.filter {
+                    !isNativeBrowserBarId(it.viewId) &&
+                        targetX in it.left..it.right &&
+                        targetY in it.top..it.bottom
+                }
+                if (tappedNonBar.isNotEmpty()) {
+                    return tappedNonBar.minWith(compareBy<EditableCandidateInfo> { areaOf(it) }.thenBy { it.index }).index
+                }
+            }
+
+            fun score(c: EditableCandidateInfo): Int {
+                var s = 0
+                val lowerId = c.viewId.lowercase(Locale.ROOT)
+                val shortId = lowerId.substringAfterLast("/")
+                if (c.isFocused && c.isEditable) s += 200
+                if (isPriorityInputViewId(lowerId)) {
+                    s += 100
+                    if (shortId in PRIORITY_INPUT_IDS) s += 10
+                }
+                if (SECONDARY_INPUT_IDS.any { lowerId.contains(it) }) s += 25
+                if (c.isEditable) s += 40
+                if (c.isFocused) s += 30
+                if (targetX != null && targetY != null && targetX in c.left..c.right && targetY in c.top..c.bottom) {
+                    s += 35
+                }
+                return s
+            }
+
+            return visible.maxWith(
+                compareBy<EditableCandidateInfo> { score(it) }
+                    .thenByDescending { -areaOf(it) }
+                    .thenByDescending { -it.index }
+            ).index
+        }
+
+        if (targetX != null && targetY != null) {
+            val underCoords = valid.filter {
+                targetX in it.left..it.right && targetY in it.top..it.bottom
+            }
+            if (underCoords.isNotEmpty()) {
+                return underCoords.minWith(compareBy<EditableCandidateInfo> { areaOf(it) }.thenBy { it.index }).index
+            }
+        }
+
+        return -1
+    }
+}
+

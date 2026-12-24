@@ -35,8 +35,8 @@ object GeminiAgentClient {
         "  - tap_xy: {\"x\": 500, \"y\": 500} (etiketsiz ikon, görsel, WebView, özel buton için 0..1000 normalize)\n" +
         "  - long_press_id: {\"id\": 12} / long_press_xy: {\"x\": 500, \"y\": 500}\n" +
         "  - double_tap_xy: {\"x\": 500, \"y\": 500}\n" +
-        "  - tap_and_type: {\"id\": 12 veya \"x\":500,\"y\":500, \"text\": \"...\", \"submit\": true|false}\n" +
-        "  - type_text: {\"text\": \"...\", \"submit\": true|false}\n" +
+        "  - tap_and_type: {\"id\": 12 veya \"x\":500,\"y\":500, \"text\": \"...\", \"clear_first\": false|true, \"submit\": true|false} — Önce hedef arama çubuğuna, büyüteç ikonuna veya metin kutusuna tıklar, açılan gerçek giriş alanını otomatik bulup odaklanır ve metni yazar (clear_first=true ise önce temizler, submit=true ise Ara/Git/Enter gönderir).\n" +
+        "  - type_text: {\"text\": \"...\", \"clear_first\": false|true, \"submit\": true|false} — Ekranda zaten açık/odaklı arama çubuğu veya metin kutusu varsa doğrudan yazar.\n" +
         "  - clear_text: {\"id\": 12} (id opsiyonel)\n" +
         "  - press_enter: {}\n" +
         "  - swipe: {\"direction\": \"up\"|\"down\"|\"left\"|\"right\"} veya {\"x1\":500,\"y1\":800,\"x2\":500,\"y2\":200}\n" +
@@ -73,7 +73,8 @@ object GeminiAgentClient {
         "5) Güvenlik: Mesaj/görsel gönderme, arama, silme, satın alma, ödeme veya hassas butonlarda HER ZAMAN confirm_required=true ve açıklayıcı confirm_text ekle. WhatsApp/SMS metin mesajı ve aramalarda whatsapp_send, sms_send, call_contact kullan.\n" +
         "6) Takılma Koruması: 'Önceki aksiyon ekranı değiştirmedi' uyarısı varsa AYNI aksiyonu tekrarlama; farklı buton, koordinat, kaydırma (swipe/scroll_and_find) veya back dene (maks. 20 adım).\n" +
         "7) SoM Önceliği: Etiketli öğelerde tap_id, yalnızca UI ağacında olmayan görsel/ikon/WebView öğelerinde 0..1000 tap_xy kullan.\n" +
-        "8) Kullanıcı kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim, değil) yalnızca son düzeltilmiş komutu uygula."
+        "8) Kullanıcı kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim, değil) yalnızca son düzeltilmiş komutu uygula.\n" +
+        "9) Evrensel Arama & Metin Yazma: Kullanıcı hangi uygulamada veya web sitesinde olursa olsun (WhatsApp büyüteç veya 'Meta AI'a sor veya ara', Google uygulaması arama çubuğu, Chrome adres çubuğu veya web sayfası içi form/input/textarea, Instagram, Telegram, YouTube, Ayarlar vb.) ekrandaki herhangi bir arama çubuğuna, büyüteç ikonuna veya metin kutusuna doğrudan tap_and_type (kutu zaten açıksa type_text) kullan. Mevcut metni silip yenisini yazmak için clear_first=true, aramayı/formu göndermek için submit=true ver. Yazıp/aradıktan sonra hemen done dönme; bir sonraki adımda yeni ekranı gözlemleyip çıkan sonuç listesinde doğru kişiye veya öğeye tıkla."
 
     fun sanitizeModel(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()

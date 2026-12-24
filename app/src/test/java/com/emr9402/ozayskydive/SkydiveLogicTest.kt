@@ -691,7 +691,99 @@ class SkydiveLogicTest {
         assertTrue(SensitiveActionGuard.getSensitiveReason("Resmi gönder", "", "com.whatsapp", false) != null)
         assertTrue(SensitiveActionGuard.getSensitiveReason("Fotoğrafı gönder", "", "com.whatsapp", false) != null)
     }
+
+    @Test
+    fun agentActionParserSupportsClearFirst() {
+        val snake = AgentActionParser.parseStrict(
+            """{"action":"tap_and_type","params":{"id":5,"text":"Merhaba","clear_first":true,"submit":true}}"""
+        )
+        assertEquals("tap_and_type", snake.action)
+        assertTrue(snake.clearFirst)
+        assertTrue(snake.submit)
+
+        val camel = AgentActionParser.parseStrict(
+            """{"action":"type_text","params":{"text":"Test","clearFirst":true}}"""
+        )
+        assertEquals("type_text", camel.action)
+        assertTrue(camel.clearFirst)
+        assertFalse(camel.submit)
+
+        val defaultOff = AgentActionParser.parseStrict(
+            """{"action":"type_text","params":{"text":"Test"}}"""
+        )
+        assertFalse(defaultOff.clearFirst)
+    }
+
+    @Test
+    fun textInputHelperPrioritizesSearchUrlAndCoordinateInputs() {
+        // Priority viewIds & AutoCompleteTextView recognition
+        assertTrue(TextInputHelper.isPriorityInputViewId("com.whatsapp:id/search_src_text"))
+        assertTrue(TextInputHelper.isPriorityInputViewId("com.android.chrome:id/url_bar"))
+        assertTrue(TextInputHelper.isPriorityInputViewId("com.google.android.googlequicksearchbox:id/search_box_text"))
+        assertTrue(TextInputHelper.isPriorityInputViewId("com.instagram.android:id/search_input"))
+        assertTrue(TextInputHelper.isPriorityInputViewId("com.whatsapp:id/entry"))
+        assertTrue(TextInputHelper.isPriorityInputViewId("app:id/custom_input"))
+        assertTrue(TextInputHelper.isEditableOrTextInput(false, "android.widget.AutoCompleteTextView"))
+        assertTrue(TextInputHelper.isEditableOrTextInput(false, "android.widget.EditText"))
+        assertFalse(TextInputHelper.isEditableOrTextInput(false, "android.widget.TextView"))
+
+        // Stage (b): priority search_src_text beats generic EditText
+        val nativeCandidates = listOf(
+            EditableCandidateInfo(0, "com.app:id/other_box", "android.widget.EditText", true, false, true, true, 10, 400, 900, 500),
+            EditableCandidateInfo(1, "com.whatsapp:id/search_src_text", "android.widget.AutoCompleteTextView", true, false, true, true, 10, 100, 900, 180)
+        )
+        assertEquals(1, TextInputHelper.selectBestEditableIndex(nativeCandidates, targetX = null, targetY = null))
+
+        // Stage (b): tapping directly on an HTML webpage input beats untouched Chrome url_bar
+        val browserCandidates = listOf(
+            EditableCandidateInfo(0, "com.android.chrome:id/url_bar", "android.widget.EditText", true, false, true, true, 50, 80, 950, 160),
+            EditableCandidateInfo(1, "html_email_field", "android.widget.EditText", true, false, true, true, 80, 680, 920, 760)
+        )
+        assertEquals(1, TextInputHelper.selectBestEditableIndex(browserCandidates, targetX = 500, targetY = 720))
+
+        // Stage (b): focused editable node wins when tapping without non-bar coordinate hit
+        val focusedCandidates = listOf(
+            EditableCandidateInfo(0, "com.android.chrome:id/url_bar", "android.widget.EditText", true, true, true, true, 50, 80, 950, 160),
+            EditableCandidateInfo(1, "html_search", "android.widget.EditText", true, false, true, true, 80, 680, 920, 760)
+        )
+        assertEquals(0, TextInputHelper.selectBestEditableIndex(focusedCandidates, targetX = 500, targetY = 120))
+
+        // Stage (c): coordinate fallback when isVisibleToUser is false in custom WebView
+        val hiddenVisCandidates = listOf(
+            EditableCandidateInfo(0, "a", "android.widget.EditText", true, false, false, true, 0, 100, 1000, 200),
+            EditableCandidateInfo(1, "b", "android.widget.EditText", true, false, false, true, 0, 500, 1000, 620)
+        )
+        assertEquals(1, TextInputHelper.selectBestEditableIndex(hiddenVisCandidates, targetX = 300, targetY = 550))
+        assertEquals(-1, TextInputHelper.selectBestEditableIndex(hiddenVisCandidates, targetX = 300, targetY = 900))
+    }
+
+    @Test
+    fun textInputHelperVerifiesTextAndDetectsHintOrBrowser() {
+        assertTrue(TextInputHelper.didTextWriteSucceed("hava durumu", "hava durumu", false, "Ara"))
+        assertTrue(TextInputHelper.didTextWriteSucceed("google.com", "https://google.com", false, "URL ara"))
+        assertFalse(TextInputHelper.didTextWriteSucceed("hava durumu", "hava durumu", true, "hava durumu"))
+        assertFalse(
+            TextInputHelper.didTextWriteSucceed(
+                "KisiAlfa",
+                "Meta AI'a sor veya ara",
+                false,
+                "Meta AI'a sor veya ara"
+            )
+        )
+        assertFalse(TextInputHelper.didTextWriteSucceed("Merhaba", "", false, "Mesaj yaz"))
+        assertTrue(TextInputHelper.didTextWriteSucceed("", "", false, null))
+        assertTrue(TextInputHelper.didTextWriteSucceed("", "Ara", true, "Ara"))
+
+        assertTrue(TextInputHelper.isWebOrBrowserContext("com.android.chrome", "android.widget.EditText", false))
+        assertTrue(TextInputHelper.isWebOrBrowserContext("com.sec.android.app.sbrowser", "android.widget.EditText", false))
+        assertTrue(TextInputHelper.isWebOrBrowserContext("org.mozilla.firefox", "android.widget.EditText", false))
+        assertTrue(TextInputHelper.isWebOrBrowserContext("com.example.app", "android.webkit.WebView", false))
+        assertTrue(TextInputHelper.isWebOrBrowserContext("com.example.app", "android.widget.EditText", true))
+        assertFalse(TextInputHelper.isWebOrBrowserContext("com.whatsapp", "android.widget.EditText", false))
+        assertFalse(TextInputHelper.isWebOrBrowserContext("com.android.settings", "android.widget.EditText", false))
+    }
 }
+
 
 
 

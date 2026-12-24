@@ -2477,59 +2477,424 @@ class OzayAccessibilityService : AccessibilityService() {
         performCustomSwipe(x1.toInt(), y1.toInt(), x2.toInt(), y2.toInt(), 240L)
     }
 
-    private fun performTypeOnNode(target: AccessibilityNodeInfo, text: String, submit: Boolean): Boolean {
+    private data class TextWriteOutcome(
+        val success: Boolean,
+        val usedPasteFallback: Boolean,
+        val detail: String
+    )
+
+    private fun hasWebViewAncestor(node: AccessibilityNodeInfo): Boolean {
+        var cur: AccessibilityNodeInfo? = try { node.parent } catch (_: Exception) { null }
+        var depth = 0
+        while (cur != null && depth < 12) {
+            val cls = cur.className?.toString().orEmpty()
+            if (cls.contains("WebView", ignoreCase = true)) return true
+            cur = try { cur.parent } catch (_: Exception) { null }
+            depth++
+        }
+        return false
+    }
+
+    private fun collectApplicationRoots(): List<AccessibilityNodeInfo> {
+        val roots = ArrayList<AccessibilityNodeInfo>()
+        getActiveAppRootNode()
+            ?.takeIf { it.packageName?.toString() != packageName }
+            ?.let { roots.add(it) }
+        try {
+            windows?.forEach { w ->
+                if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    val r = w.root
+                    if (r != null && r.packageName?.toString() != packageName && roots.none { it == r }) {
+                        roots.add(r)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return roots
+    }
+
+    private fun findActiveEditableNode(targetX: Int? = null, targetY: Int? = null): AccessibilityNodeInfo? {
+        val roots = collectApplicationRoots()
+        if (roots.isEmpty()) return null
+
+        // (a) Currently focused input node
+        for (root in roots) {
+            val focused = try { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) } catch (_: Exception) { null }
+            if (focused != null &&
+                focused.packageName?.toString() != packageName &&
+                focused.isEnabled &&
+                focused.isEditable
+            ) {
+                return focused
+            }
+        }
+
+        // (b) Visible editable / EditText / AutoCompleteTextView with priority viewIds, and (c) coordinate fallback
+        val nodeList = ArrayList<AccessibilityNodeInfo>()
+        val infoList = ArrayList<EditableCandidateInfo>()
+        val seenKeys = HashSet<String>()
+
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            if (node.packageName?.toString() == packageName) return
+            val cls = node.className?.toString().orEmpty()
+            val isCandidate = TextInputHelper.isEditableOrTextInput(node.isEditable, cls)
+            if (isCandidate && node.isEnabled) {
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                val vid = node.viewIdResourceName.orEmpty()
+                val dedupKey = "$vid|${r.left},${r.top},${r.right},${r.bottom}|$cls"
+                if (r.width() > 4 && r.height() > 4 && seenKeys.add(dedupKey)) {
+                    val idx = nodeList.size
+                    nodeList.add(node)
+                    infoList.add(
+                        EditableCandidateInfo(
+                            index = idx,
+                            viewId = vid,
+                            className = cls,
+                            isEditable = node.isEditable,
+                            isFocused = node.isFocused,
+                            isVisibleToUser = node.isVisibleToUser,
+                            isEnabled = node.isEnabled,
+                            left = r.left,
+                            top = r.top,
+                            right = r.right,
+                            bottom = r.bottom
+                        )
+                    )
+                }
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i))
+            }
+        }
+
+        for (root in roots) {
+            walk(root)
+        }
+
+        val bestIdx = TextInputHelper.selectBestEditableIndex(infoList, targetX, targetY)
+        if (bestIdx >= 0 && bestIdx < nodeList.size) {
+            return nodeList[bestIdx]
+        }
+
+        // Final (c) coordinate fallback directly on active root
+        if (targetX != null && targetY != null) {
+            return findNodeAtCoords(roots.first(), targetX, targetY, preferEditable = true)
+        }
+        return null
+    }
+
+    private fun waitForEditableNode(
+        targetX: Int?,
+        targetY: Int?,
+        timeoutMs: Long = 550L,
+        pollMs: Long = 100L,
+        initialDelayMs: Long = 100L
+    ): AccessibilityNodeInfo? {
+        if (initialDelayMs > 0L) {
+            sleepInterruptible(initialDelayMs)
+        }
+        val startMs = SystemClock.elapsedRealtime()
+        val deadline = startMs + timeoutMs
+        while (!stopFlag.get()) {
+            val candidate = findActiveEditableNode(targetX, targetY)
+            val elapsed = SystemClock.elapsedRealtime() - startMs
+            if (candidate != null) {
+                val vid = candidate.viewIdResourceName.orEmpty()
+                if (candidate.isFocused || TextInputHelper.isPriorityInputViewId(vid) || elapsed >= 250L) {
+                    return candidate
+                }
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) break
+            sleepInterruptible(pollMs)
+        }
+        return findActiveEditableNode(targetX, targetY)
+    }
+
+    private fun readNonHintTextLength(node: AccessibilityNodeInfo): Int {
+        val isHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
+        return if (isHint) 0 else (node.text?.length ?: 0)
+    }
+
+    private fun restoreClipboardLater(
+        cm: ClipboardManager,
+        prevClip: ClipData?,
+        tempLabel: String?,
+        delayMs: Long
+    ) {
+        mainHandler.postDelayed({
+            try {
+                if (tempLabel == null || cm.primaryClipDescription?.label?.toString() == tempLabel) {
+                    if (prevClip != null) {
+                        cm.setPrimaryClip(prevClip)
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        cm.clearPrimaryClip()
+                    }
+                }
+            } catch (_: Exception) {}
+        }, delayMs)
+    }
+
+    private fun performClearNodeText(target: AccessibilityNodeInfo): Boolean {
+        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        try { target.refresh() } catch (_: Exception) {}
+        val curLen = readNonHintTextLength(target)
+        if (curLen <= 0) return true
+
+        val selArgs = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, curLen)
+        }
+        target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+
+        val emptyArgs = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+        }
+        target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, emptyArgs)
+        sleepInterruptible(80L)
+        try { target.refresh() } catch (_: Exception) {}
+        val remainingLen = readNonHintTextLength(target)
+        if (remainingLen == 0) return true
+
+        try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+            val prevClip = try { cm?.primaryClip } catch (_: Exception) { null }
+            val reSel = Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, remainingLen)
+            }
+            target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, reSel)
+            target.performAction(AccessibilityNodeInfo.ACTION_CUT)
+            if (cm != null) {
+                restoreClipboardLater(cm, prevClip, tempLabel = null, delayMs = 300L)
+            }
+        } catch (_: Exception) {}
+        sleepInterruptible(60L)
+        try { target.refresh() } catch (_: Exception) {}
+        return readNonHintTextLength(target) == 0
+    }
+
+    private fun pasteTextWithClipboardRestore(
+        target: AccessibilityNodeInfo,
+        text: String,
+        selectExistingFirst: Boolean
+    ): Boolean {
+        val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+        val prevClip: ClipData? = try { cm.primaryClip } catch (_: Exception) { null }
+        val tempLabel = "ozay_paste_tmp"
+        return try {
+            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            if (selectExistingFirst) {
+                try { target.refresh() } catch (_: Exception) {}
+                val len = readNonHintTextLength(target)
+                if (len > 0) {
+                    val selArgs = Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
+                    }
+                    target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                }
+            }
+            cm.setPrimaryClip(ClipData.newPlainText(tempLabel, text))
+            sleepInterruptible(40L)
+            val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            restoreClipboardLater(cm, prevClip, tempLabel, 400L)
+            pasted
+        } catch (_: Exception) {
+            restoreClipboardLater(cm, prevClip, tempLabel, 400L)
+            false
+        }
+    }
+
+    private fun performSafeTextInput(
+        target: AccessibilityNodeInfo,
+        text: String,
+        clearFirst: Boolean = false,
+        submit: Boolean = false
+    ): TextWriteOutcome {
+        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        if (!target.isFocused) {
+            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            sleepInterruptible(60L)
+            try { target.refresh() } catch (_: Exception) {}
+        }
+
+        if (clearFirst) {
+            performClearNodeText(target)
+        }
+
+        val setTextStartMs = SystemClock.elapsedRealtime()
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        var ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        if (!ok) {
-            try {
-                val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("ozay", text))
-                ok = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-            } catch (_: Exception) {}
+        val setTextReturnedOk = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+        sleepInterruptible(150L)
+        val refreshed = try { target.refresh() } catch (_: Exception) { false }
+        val verifyNode = if (refreshed) target else (findActiveEditableNode() ?: target)
+
+        val actualText = verifyNode.text?.toString()
+        val isShowingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && verifyNode.isShowingHintText
+        val hintText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) verifyNode.hintText?.toString() else null
+        val textOk = TextInputHelper.didTextWriteSucceed(text, actualText, isShowingHint, hintText)
+
+        val vid = verifyNode.viewIdResourceName.orEmpty()
+        val pkg = verifyNode.packageName?.toString().orEmpty()
+        val cls = verifyNode.className?.toString().orEmpty()
+        val isWebFormInput = !TextInputHelper.isNativeBrowserBarId(vid) &&
+            TextInputHelper.isWebOrBrowserContext(pkg, cls, hasWebViewAncestor(verifyNode))
+        val webChanged = lastContentChangeMs >= setTextStartMs
+        val needsPaste = !setTextReturnedOk || !textOk || (isWebFormInput && !webChanged)
+
+        var finalOk = setTextReturnedOk && textOk
+        if (needsPaste) {
+            val pasted = pasteTextWithClipboardRestore(
+                target = verifyNode,
+                text = text,
+                selectExistingFirst = textOk || clearFirst
+            )
+            sleepInterruptible(120L)
+            try { verifyNode.refresh() } catch (_: Exception) {}
+            val afterText = verifyNode.text?.toString()
+            val afterHintShowing = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && verifyNode.isShowingHintText
+            val afterHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) verifyNode.hintText?.toString() else null
+            finalOk = pasted || TextInputHelper.didTextWriteSucceed(text, afterText, afterHintShowing, afterHint)
         }
+
         if (submit) {
-            sleepInterruptible(160L)
-            pressEnterOnFocused()
+            sleepInterruptible(200L)
+            pressEnterOnFocused(verifyNode)
         }
-        return ok
+
+        val detail = when {
+            finalOk && needsPaste -> "ok (paste)"
+            finalOk -> "ok (set_text)"
+            else -> "doğrulanamadı"
+        }
+        return TextWriteOutcome(success = finalOk, usedPasteFallback = needsPaste, detail = detail)
+    }
+
+    private fun executeTapAndType(
+        px: Int,
+        py: Int,
+        text: String,
+        clearFirst: Boolean,
+        submit: Boolean
+    ): TextWriteOutcome {
+        performTap(px, py)
+        var target = waitForEditableNode(
+            targetX = px,
+            targetY = py,
+            timeoutMs = 550L,
+            pollMs = 100L,
+            initialDelayMs = 120L
+        )
+        if (target == null && !stopFlag.get()) {
+            performTap(px, py)
+            target = waitForEditableNode(
+                targetX = px,
+                targetY = py,
+                timeoutMs = 300L,
+                pollMs = 100L,
+                initialDelayMs = 100L
+            )
+        }
+        if (target == null) {
+            return TextWriteOutcome(success = false, usedPasteFallback = false, detail = "yazılabilir alan bulunamadı")
+        }
+        return performSafeTextInput(target, text, clearFirst = clearFirst, submit = submit)
+    }
+
+    private fun executeTypeText(
+        text: String,
+        clearFirst: Boolean,
+        submit: Boolean
+    ): TextWriteOutcome {
+        val target = waitForEditableNode(
+            targetX = null,
+            targetY = null,
+            timeoutMs = 350L,
+            pollMs = 100L,
+            initialDelayMs = 0L
+        ) ?: return TextWriteOutcome(success = false, usedPasteFallback = false, detail = "odaklı metin kutusu bulunamadı")
+        return performSafeTextInput(target, text, clearFirst = clearFirst, submit = submit)
+    }
+
+    private fun performTypeOnNode(target: AccessibilityNodeInfo, text: String, submit: Boolean): Boolean {
+        return performSafeTextInput(target, text, clearFirst = false, submit = submit).success
     }
 
     private fun performType(text: String, submit: Boolean = false) {
-        val root = getActiveAppRootNode() ?: return
-        val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root) ?: return
-        performTypeOnNode(target, text, submit)
+        executeTypeText(text, clearFirst = false, submit = submit)
     }
 
     private fun clearTargetOrFocusedText(targetSom: SomNode?): Boolean {
-        val root = getActiveAppRootNode() ?: return false
         val targetNode = if (targetSom != null) {
-            findNodeAtCoords(root, targetSom.centerX, targetSom.centerY, preferEditable = true)
+            findActiveEditableNode(targetSom.centerX, targetSom.centerY)
         } else {
-            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
+            findActiveEditableNode()
         } ?: return false
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
-        }
-        return targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        return performClearNodeText(targetNode)
     }
 
-    private fun pressEnterOnFocused() {
-        val root = getActiveAppRootNode() ?: return
-        val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
+    private fun pressEnterOnFocused(preferredTarget: AccessibilityNodeInfo? = null) {
+        val target = preferredTarget ?: findActiveEditableNode()
         var sent = false
         if (target != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             sent = target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }
         if (!sent) {
+            // Try IME keyboard action buttons first (Ara/Search/Git/Go/Tamam/Enter)
+            try {
+                val imeRoots = windows
+                    ?.filter { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD && it.root != null }
+                    ?.mapNotNull { it.root }
+                    .orEmpty()
+                for (imeRoot in imeRoots) {
+                    val imeBtn = findNodeRecursive(imeRoot) { node ->
+                        if (node.packageName?.toString() == packageName) return@findNodeRecursive false
+                        if (!node.isClickable && node.contentDescription == null && node.text == null) {
+                            return@findNodeRecursive false
+                        }
+                        val id = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
+                        val d = TurkishText.foldTrWords(node.contentDescription?.toString().orEmpty())
+                        val t = TurkishText.foldTrWords(node.text?.toString().orEmpty())
+                        val labelHit = d in setOf("ara", "search", "git", "go", "tamam", "done", "ileri", "next", "enter") ||
+                            t in setOf("ara", "search", "git", "go", "tamam", "done", "ileri", "next", "enter")
+                        val idHit = id.contains("ime_action") || id.endsWith(":id/enter") ||
+                            id.contains("key_pos_ime_action") || id.endsWith(":id/search") || id.endsWith(":id/go")
+                        labelHit || idHit
+                    }
+                    if (imeBtn != null && tapNodeOrBounds(imeBtn)) {
+                        sent = true
+                        break
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        if (!sent) {
+            val root = getActiveAppRootNode() ?: return
             val actionBtn = findNodeRecursive(root) { node ->
                 if (node.packageName?.toString() == packageName) return@findNodeRecursive false
                 if (!node.isClickable && node.contentDescription == null) return@findNodeRecursive false
+                val rawLabel = node.text?.toString()?.trim().orEmpty().ifEmpty {
+                    node.contentDescription?.toString()?.trim().orEmpty()
+                }
+                val resId = node.viewIdResourceName.orEmpty()
+                val pkg = node.packageName?.toString().orEmpty()
+                // Never bypass confirmation for messaging send/call/delete/purchase buttons
+                if (SensitiveActionGuard.getSensitiveReason(rawLabel, resId, pkg, false) != null) {
+                    return@findNodeRecursive false
+                }
+                val lowerId = resId.lowercase(Locale.ROOT)
                 val d = TurkishText.foldTrWords(node.contentDescription?.toString().orEmpty())
                 val t = TurkishText.foldTrWords(node.text?.toString().orEmpty())
-                d == "ara" || d == "search" || d == "gonder" || d == "send" ||
-                    t == "ara" || t == "search" || t == "gonder" || t == "send"
+                lowerId.endsWith(":id/search_go_btn") ||
+                    lowerId.endsWith(":id/search_submit") ||
+                    lowerId.endsWith(":id/search_button") ||
+                    d in setOf("ara", "search", "git", "go") ||
+                    t in setOf("ara", "search", "git", "go")
             }
             if (actionBtn != null) {
                 tapNodeOrBounds(actionBtn)
@@ -2540,7 +2905,7 @@ class OzayAccessibilityService : AccessibilityService() {
     private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
         if (node == null) return null
         if (node.packageName?.toString() == packageName) return null
-        if (node.isEditable) return node
+        if (TextInputHelper.isEditableOrTextInput(node.isEditable, node.className?.toString().orEmpty())) return node
         for (i in 0 until node.childCount) {
             val found = findFirstEditable(node.getChild(i))
             if (found != null) return found
@@ -2569,7 +2934,8 @@ class OzayAccessibilityService : AccessibilityService() {
             node.getBoundsInScreen(r)
             if (r.contains(px, py) && r.width() > 4 && r.height() > 4) {
                 val area = r.width().toLong() * r.height().toLong()
-                val matchesPref = !preferEditable || node.isEditable
+                val matchesPref = !preferEditable ||
+                    TextInputHelper.isEditableOrTextInput(node.isEditable, node.className?.toString().orEmpty())
                 if (matchesPref && area <= bestArea) {
                     best = node
                     bestArea = area
@@ -3355,18 +3721,32 @@ class OzayAccessibilityService : AccessibilityService() {
                                 setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                 break
                             }
-                            performTap(px, py)
-                            sleepInterruptible(260L)
-                            performType(act.text, act.submit)
-                            completedSteps.add("Adım $step: tap_and_type(id=${act.id},'${act.text.take(24)}',submit=${act.submit})")
+                            val outcome = executeTapAndType(
+                                px = px,
+                                py = py,
+                                text = act.text,
+                                clearFirst = act.clearFirst,
+                                submit = act.submit
+                            )
+                            completedSteps.add(
+                                "Adım $step: tap_and_type(id=${act.id},'${act.text.take(24)}',clear=${act.clearFirst},submit=${act.submit}) -> ${outcome.detail}"
+                            )
                             loopGuard.recordExecutedAction(act.action)
-                            minSettleMs = 800L
-                            maxWaitMs = 1300L
+                            minSettleMs = if (act.submit) 950L else 750L
+                            maxWaitMs = if (act.submit) 1500L else 1200L
                         }
                         "type_text" -> {
-                            performType(act.text, act.submit)
-                            completedSteps.add("Adım $step: type_text('${act.text.take(28)}',submit=${act.submit})")
+                            val outcome = executeTypeText(
+                                text = act.text,
+                                clearFirst = act.clearFirst,
+                                submit = act.submit
+                            )
+                            completedSteps.add(
+                                "Adım $step: type_text('${act.text.take(28)}',clear=${act.clearFirst},submit=${act.submit}) -> ${outcome.detail}"
+                            )
                             loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = if (act.submit) 950L else 750L
+                            maxWaitMs = if (act.submit) 1500L else 1200L
                         }
                         "clear_text" -> {
                             val node = if (act.id > 0) obs.nodes.firstOrNull { it.id == act.id } else null
