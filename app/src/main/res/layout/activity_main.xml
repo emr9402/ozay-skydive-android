@@ -355,7 +355,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="Her Adımda Ekran Görüntüsü"
+                            android:text="Canlı SoM Görsel Mod"
                             android:textColor="#F1F5F9"
                             android:textSize="14sp"
                             android:textStyle="bold" />
@@ -365,7 +365,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
-                            android:text="Kapalı = ⚡ Turbo Hibrit (3x hızlı, gerekince görsel alır)"
+                            android:text="Her adımda 720p SoM ekran + UI ağacı birlikte analiz edilir"
                             android:textColor="#94A3B8"
                             android:textSize="12sp" />
                     </LinearLayout>
@@ -379,8 +379,8 @@
                         android:paddingTop="4dp"
                         android:paddingEnd="10dp"
                         android:paddingBottom="4dp"
-                        android:text="⚡ Turbo"
-                        android:textColor="#34D399"
+                        android:text="👁 Canlı SoM"
+                        android:textColor="#8AD8FF"
                         android:textSize="11.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>

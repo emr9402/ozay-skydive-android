@@ -9,18 +9,25 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
@@ -32,6 +39,7 @@ import android.util.Base64
 import android.util.TypedValue
 import android.view.Display
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -53,6 +61,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class OzayAccessibilityService : AccessibilityService() {
 
@@ -63,6 +72,10 @@ class OzayAccessibilityService : AccessibilityService() {
         private const val CONFIRM_TIMEOUT_SECONDS = 45L
         private const val CONFIRM_VOICE_TIMEOUT_MS = 7000L
         private const val VOICE_SILENCE_COMMIT_MS = 2400L
+        private const val MAX_AGENT_STEPS = 18
+        private const val SOM_TARGET_WIDTH = 720
+        private const val SOM_JPEG_QUALITY = 75
+        private const val MAX_SOM_NODES = 65
 
         private val APP_ALIASES: Map<String, List<String>> = mapOf(
             "whatsapp" to listOf("com.whatsapp", "com.whatsapp.w4b"),
@@ -169,6 +182,24 @@ class OzayAccessibilityService : AccessibilityService() {
     @Volatile
     private var confirmVoiceDeadlineMs = 0L
 
+    private val uiEventMonitor = Object()
+    @Volatile
+    private var lastWindowChangeMs = 0L
+    @Volatile
+    private var lastContentChangeMs = 0L
+
+    private var cameraManager: CameraManager? = null
+    private var rearFlashCameraId: String? = null
+    @Volatile
+    private var isTorchOn = false
+    private val torchCallback = object : CameraManager.TorchCallback() {
+        override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+            if (cameraId == rearFlashCameraId) {
+                isTorchOn = enabled
+            }
+        }
+    }
+
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
     ).toInt()
@@ -177,6 +208,7 @@ class OzayAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        initFlashlightController()
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 tts?.language = Locale("tr", "TR")
@@ -189,7 +221,39 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    private fun initFlashlightController() {
+        try {
+            val cm = getSystemService(CAMERA_SERVICE) as? CameraManager ?: return
+            cameraManager = cm
+            rearFlashCameraId = cm.cameraIdList.firstOrNull { id ->
+                val chars = cm.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val facingBack = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                hasFlash && facingBack
+            } ?: cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
+            cm.registerTorchCallback(torchCallback, mainHandler)
+        } catch (_: Exception) {}
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val ev = event ?: return
+        val evPkg = ev.packageName?.toString().orEmpty()
+        if (evPkg == packageName && running.get()) return
+        val now = SystemClock.elapsedRealtime()
+        when (ev.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                lastWindowChangeMs = now
+                lastContentChangeMs = now
+                synchronized(uiEventMonitor) { uiEventMonitor.notifyAll() }
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                lastContentChangeMs = now
+                synchronized(uiEventMonitor) { uiEventMonitor.notifyAll() }
+            }
+        }
+    }
 
     override fun onInterrupt() {
         stopTask()
@@ -199,6 +263,7 @@ class OzayAccessibilityService : AccessibilityService() {
         super.onDestroy()
         stopTask()
         hideOverlay()
+        try { cameraManager?.unregisterTorchCallback(torchCallback) } catch (_: Exception) {}
         speechRecognizer?.destroy()
         tts?.shutdown()
         worker.shutdownNow()
@@ -364,7 +429,7 @@ class OzayAccessibilityService : AccessibilityService() {
         }
         btnVision = visionBtn
 
-        val stop = makeChip("⏹", "#451A22", "#FCA5A5") {
+        val stop = makeChip("■", "#451A22", "#FCA5A5") {
             stopTask()
         }.apply {
             visibility = View.GONE
@@ -988,6 +1053,144 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun requestUserInput(question: String): String? {
+        if (stopFlag.get() || !Settings.canDrawOverlays(this)) return null
+        val answerRef = AtomicReference<String?>(null)
+        val decided = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+
+        fun finishAnswer(ans: String?) {
+            if (!decided.compareAndSet(false, true)) return
+            answerRef.set(ans?.trim()?.takeIf { it.isNotEmpty() })
+            stopConfirmVoiceListening()
+            mainHandler.post { setOverlayFocusable(false) }
+            latch.countDown()
+        }
+
+        activeConfirmCancel = { finishAnswer(null) }
+        activeConfirmLatch = latch
+
+        mainHandler.post {
+            if (overlayView == null && Settings.canDrawOverlays(this)) showOverlay()
+            closeInputMode()
+            expandPill(true)
+            setStatus("Yanıt bekleniyor...", "#38BDF8")
+            val container = confirmContainer ?: run {
+                finishAnswer(null)
+                return@post
+            }
+            container.removeAllViews()
+
+            val qTv = TextView(this).apply {
+                text = question
+                setTextColor(Color.parseColor("#E8F6FF"))
+                textSize = 12.5f
+                setTypeface(null, Typeface.BOLD)
+                maxWidth = dp(255)
+            }
+            container.addView(qTv)
+
+            val inputRowLocal = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+
+            val etAns = EditText(this).apply {
+                hint = "Yanıt yaz..."
+                setHintTextColor(Color.parseColor("#64748B"))
+                setTextColor(Color.WHITE)
+                textSize = 12.5f
+                isSingleLine = true
+                imeOptions = EditorInfo.IME_ACTION_SEND
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#FF080C15"))
+                    cornerRadius = dp(10).toFloat()
+                    setStroke(dp(1), Color.parseColor("#448AD8FF"))
+                }
+                layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f)
+            }
+            etAns.setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) setOverlayFocusable(true)
+            }
+            etAns.setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
+                    val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.hideSoftInputFromWindow(etAns.windowToken, 0)
+                    finishAnswer(etAns.text.toString())
+                    true
+                } else false
+            }
+
+            val btnSend = makeGradientChip("➤", "#38BDF8", "#6366F1") {
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.hideSoftInputFromWindow(etAns.windowToken, 0)
+                finishAnswer(etAns.text.toString())
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(dp(38), dp(36)).apply { marginStart = dp(6) }
+                setPadding(0, 0, 0, 0)
+            }
+
+            inputRowLocal.addView(etAns)
+            inputRowLocal.addView(btnSend)
+            container.addView(inputRowLocal)
+
+            val btnRowLocal = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+
+            val btnVoiceAns = makeStyledActionChip("🎤 Cevapla", "#1A2234", "#5538BDF8", "#8AD8FF") {
+                if (canStartHandsFreeVoice()) {
+                    setStatus("🎤 Yanıtını söyle...", "#34D399")
+                    startConfirmVoiceListening("Yanıt bekleniyor...") { spoken ->
+                        if (VoiceConfirmParser.parseConfirmDecision(spoken) == VoiceConfirmDecision.CANCEL) {
+                            finishAnswer(null)
+                            true
+                        } else if (spoken.trim().length >= 2) {
+                            finishAnswer(spoken)
+                            true
+                        } else false
+                    }
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply { marginEnd = dp(6) }
+            }
+
+            val btnCancel = makeStyledActionChip("✕ İptal", "#3A1720", "#88EF4444", "#FCA5A5") {
+                finishAnswer(null)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
+            }
+
+            btnRowLocal.addView(btnVoiceAns)
+            btnRowLocal.addView(btnCancel)
+            container.addView(btnRowLocal)
+            container.visibility = View.VISIBLE
+            clampOverlayPosition(true)
+        }
+
+        return try {
+            val completed = latch.await(CONFIRM_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            if (completed && !stopFlag.get()) answerRef.get() else null
+        } catch (_: InterruptedException) {
+            null
+        } finally {
+            stopConfirmVoiceListening()
+            mainHandler.post { setOverlayFocusable(false) }
+            activeConfirmCancel = null
+            activeConfirmLatch = null
+            clearConfirmationCard()
+        }
+    }
+
     fun hideOverlay() {
         cancelPendingConfirm()
         overlayView?.let { v ->
@@ -1065,6 +1268,7 @@ class OzayAccessibilityService : AccessibilityService() {
         stopFlag.set(true)
         running.set(false)
         listeningSession.set(false)
+        synchronized(uiEventMonitor) { uiEventMonitor.notifyAll() }
         cancelPendingConfirm()
         commitRunnable?.let { mainHandler.removeCallbacks(it) }
         commitRunnable = null
@@ -1777,6 +1981,26 @@ class OzayAccessibilityService : AccessibilityService() {
                 setStatus("✓ Son uygulamalar", "#34D399")
                 true
             }
+            g == "hizli ayarlari ac" || g == "hizli ayarlar" || g == "kontrol merkezini ac" -> {
+                performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+                setStatus("✓ Hızlı ayarlar açıldı", "#34D399")
+                true
+            }
+            g == "el fenerini ac" || g == "feneri ac" || g == "flasi ac" || g == "fener ac" -> {
+                val res = executeToggleFlashlight("on")
+                setStatus("✓ $res", "#34D399")
+                true
+            }
+            g == "el fenerini kapat" || g == "feneri kapat" || g == "flasi kapat" || g == "fener kapat" -> {
+                val res = executeToggleFlashlight("off")
+                setStatus("✓ $res", "#34D399")
+                true
+            }
+            g == "ekran goruntusu al" || g == "screenshot al" || g == "ss al" -> {
+                val ok = takeAndSaveScreenshot()
+                setStatus(if (ok) "✓ Ekran görüntüsü alındı" else "Ekran görüntüsü alınamadı", if (ok) "#34D399" else "#F59E0B")
+                true
+            }
             Regex("^(.+?)\\s+(?:ac|uygulamasini ac)$").matches(g) &&
                 !MULTI_STEP_KEYWORDS_REGEX.containsMatchIn(g) -> {
                 val appName = g
@@ -1813,97 +2037,389 @@ class OzayAccessibilityService : AccessibilityService() {
         return activeRoot
     }
 
-    private fun collectUiSummary(): Pair<String, Int> {
-        val root = getActiveAppRootNode() ?: return Pair("Aktif pencere okunamadı.", 0)
-        val pkg = root.packageName?.toString().orEmpty()
-        val out = StringBuilder()
+    private data class SomObservation(
+        val activePackage: String,
+        val screenWidth: Int,
+        val screenHeight: Int,
+        val nodes: List<SomNode>,
+        val passiveTexts: List<String>,
+        val uiSummaryText: String,
+        val uiHash: String
+    )
+
+    private data class ScreenshotCaptureResult(
+        val base64: String?,
+        val visualHash: String,
+        val isSecureBlack: Boolean,
+        val failureCode: Int
+    )
+
+    private fun collectSomObservation(): SomObservation {
         val dm = resources.displayMetrics
-        val sw = dm.widthPixels
-        val sh = dm.heightPixels
-        val seen = HashSet<String>()
-        var count = 0
+        val sw = dm.widthPixels.coerceAtLeast(2)
+        val sh = dm.heightPixels.coerceAtLeast(2)
+        val root = getActiveAppRootNode()
+            ?: return SomObservation(
+                activePackage = "bilinmiyor",
+                screenWidth = sw,
+                screenHeight = sh,
+                nodes = emptyList(),
+                passiveTexts = emptyList(),
+                uiSummaryText = "Aktif pencere okunamadı.",
+                uiHash = "empty"
+            )
+        val pkg = root.packageName?.toString().orEmpty().ifEmpty { "bilinmiyor" }
+        val nodes = ArrayList<SomNode>()
+        val passiveTexts = ArrayList<String>()
+        val seenInteractive = HashSet<String>()
+        val seenPassive = HashSet<String>()
 
         fun walk(node: AccessibilityNodeInfo?) {
-            if (node == null || count >= 75) return
+            if (node == null) return
             if (node.packageName?.toString() == packageName && pkg != packageName) return
             val txt = node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            val resId = node.viewIdResourceName?.substringAfterLast("/")?.take(22).orEmpty()
-            val clickable = node.isClickable || node.isEditable || node.isCheckable
-            if (txt.isNotEmpty() || desc.isNotEmpty() || clickable) {
+            val resId = node.viewIdResourceName?.substringAfterLast("/")?.take(32).orEmpty()
+            val label = txt.ifEmpty { desc }
+            val interactive = node.isClickable || node.isEditable || node.isCheckable || node.isLongClickable
+
+            if (interactive && nodes.size < MAX_SOM_NODES) {
                 val r = Rect()
                 node.getBoundsInScreen(r)
-                if (r.width() > 8 && r.height() > 8 && r.bottom > 0 && r.top < sh && r.right > 0 && r.left < sw) {
-                    val cx = r.centerX().coerceIn(1, sw - 1)
-                    val cy = r.centerY().coerceIn(1, sh - 1)
-                    val label = if (txt.isNotEmpty()) txt else desc
-                    if (label.isNotEmpty() || node.isEditable || resId.isNotEmpty()) {
-                        val key = "${cx / 18}_${cy / 18}_${label.take(16)}_${resId.take(12)}"
-                        if (seen.add(key)) {
-                            out.append("[").append(cx).append(",").append(cy)
-                            val flags = mutableListOf<String>()
-                            if (node.isEditable) flags.add("edit")
-                            if (node.isClickable) flags.add("click")
-                            if (node.isScrollable) flags.add("scroll")
-                            if (resId.isNotEmpty()) flags.add("id=$resId")
-                            if (flags.isNotEmpty()) out.append("|").append(flags.joinToString(","))
-                            out.append("] ").append(label.replace("\n", " ").take(45)).append(" ; ")
-                            count++
-                        }
+                if (r.width() > 10 && r.height() > 10 && r.bottom > 0 && r.top < sh && r.right > 0 && r.left < sw) {
+                    val left = r.left.coerceIn(0, sw - 1)
+                    val top = r.top.coerceIn(0, sh - 1)
+                    val right = r.right.coerceIn(left + 1, sw)
+                    val bottom = r.bottom.coerceIn(top + 1, sh)
+                    val cx = ((left + right) / 2).coerceIn(1, sw - 1)
+                    val cy = ((top + bottom) / 2).coerceIn(1, sh - 1)
+                    val dedupKey = "${cx / 16}_${cy / 16}_${resId.take(14)}_${label.take(16)}"
+                    if (seenInteractive.add(dedupKey)) {
+                        nodes.add(
+                            SomNode(
+                                id = nodes.size + 1,
+                                left = left,
+                                top = top,
+                                right = right,
+                                bottom = bottom,
+                                centerX = cx,
+                                centerY = cy,
+                                normX = NormalizedCoords.toNormX(cx, sw),
+                                normY = NormalizedCoords.toNormY(cy, sh),
+                                label = label,
+                                resId = resId,
+                                clickable = node.isClickable,
+                                editable = node.isEditable,
+                                scrollable = node.isScrollable,
+                                checkable = node.isCheckable,
+                                checked = node.isChecked
+                            )
+                        )
+                    }
+                }
+            } else if (!interactive && label.length >= 2 && passiveTexts.size < 25) {
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                if (r.width() > 6 && r.height() > 6 && r.bottom > 0 && r.top < sh && r.right > 0 && r.left < sw) {
+                    val shortLbl = label.replace("\n", " ").take(45)
+                    if (seenPassive.add(shortLbl)) {
+                        passiveTexts.add(shortLbl)
                     }
                 }
             }
+
             for (i in 0 until node.childCount) {
                 walk(node.getChild(i))
             }
         }
+
         walk(root)
-        val summary = out.toString().ifEmpty { "Ekranda okunabilir öğe yok." }
-        return Pair(summary, count)
+        val summary = SomFormatter.formatForPrompt(nodes, passiveTexts)
+        val hash = SomFormatter.computeUiHash(pkg, nodes, passiveTexts)
+        return SomObservation(pkg, sw, sh, nodes, passiveTexts, summary, hash)
     }
 
-    private fun captureScreenshotBase64(): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+    private fun setOverlayVisibilitySync(visible: Boolean) {
+        val v = overlayView ?: return
         val latch = CountDownLatch(1)
-        var result: String? = null
+        mainHandler.post {
+            try {
+                v.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+            } catch (_: Exception) {}
+            latch.countDown()
+        }
+        try { latch.await(150L, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+    }
+
+    private fun captureSomScreenshot(
+        nodes: List<SomNode>,
+        screenW: Int,
+        screenH: Int
+    ): ScreenshotCaptureResult {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return ScreenshotCaptureResult(null, "noapi", isSecureBlack = false, failureCode = -1)
+        }
+
+        val wasVisible = overlayView?.visibility == View.VISIBLE
+        if (wasVisible) {
+            setOverlayVisibilitySync(false)
+            try { Thread.sleep(55L) } catch (_: InterruptedException) {}
+        }
+
+        val latch = CountDownLatch(1)
+        var base64Result: String? = null
+        var visualHash = "noshot"
+        var isSecure = false
+        var failCode = 0
+
         try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
                 mainExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
+                        var hw: Bitmap? = null
+                        var sw: Bitmap? = null
+                        var scaled: Bitmap? = null
                         try {
-                            val hw = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                            hw = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
                             screenshot.hardwareBuffer.close()
                             if (hw != null) {
-                                val sw = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                sw = hw.copy(Bitmap.Config.ARGB_8888, false)
                                 hw.recycle()
-                                val targetW = 384
-                                val targetH = (sw.height * targetW.toFloat() / sw.width).toInt().coerceAtLeast(100)
-                                val scaled = Bitmap.createScaledBitmap(sw, targetW, targetH, true)
+                                hw = null
+
+                                val origW = sw.width.coerceAtLeast(1)
+                                val origH = sw.height.coerceAtLeast(1)
+                                val targetW = SOM_TARGET_WIDTH
+                                val targetH = (origH * targetW.toFloat() / origW).roundToInt().coerceAtLeast(120)
+                                val rawScaled = Bitmap.createScaledBitmap(sw, targetW, targetH, true)
                                 sw.recycle()
-                                val bos = ByteArrayOutputStream()
-                                scaled.compress(Bitmap.CompressFormat.JPEG, 55, bos)
-                                scaled.recycle()
-                                result = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+                                sw = null
+                                scaled = if (rawScaled.isMutable) {
+                                    rawScaled
+                                } else {
+                                    val mut = rawScaled.copy(Bitmap.Config.ARGB_8888, true)
+                                    rawScaled.recycle()
+                                    mut
+                                }
+
+                                // Sample 16x16 interior grid BEFORE drawing SoM labels
+                                val sampleRgb = IntArray(256)
+                                val grayGrid = IntArray(256)
+                                val sxMin = (scaled.width * 0.08f).toInt()
+                                val sxSpan = (scaled.width * 0.84f).toInt().coerceAtLeast(1)
+                                val syMin = (scaled.height * 0.08f).toInt()
+                                val sySpan = (scaled.height * 0.84f).toInt().coerceAtLeast(1)
+                                var idx = 0
+                                for (gy in 0 until 16) {
+                                    val py = (syMin + (gy * sySpan) / 15).coerceIn(0, scaled.height - 1)
+                                    for (gx in 0 until 16) {
+                                        val px = (sxMin + (gx * sxSpan) / 15).coerceIn(0, scaled.width - 1)
+                                        val pixel = scaled.getPixel(px, py)
+                                        sampleRgb[idx] = pixel
+                                        val r = (pixel shr 16) and 0xFF
+                                        val g = (pixel shr 8) and 0xFF
+                                        val b = pixel and 0xFF
+                                        grayGrid[idx] = (r * 30 + g * 59 + b * 11) / 100
+                                        idx++
+                                    }
+                                }
+
+                                visualHash = ScreenFrameAnalyzer.computeVisualGridHash(grayGrid)
+                                if (ScreenFrameAnalyzer.isLikelySecureBlackFrame(sampleRgb)) {
+                                    isSecure = true
+                                } else {
+                                    drawSomBadgesOnBitmap(scaled, nodes, screenW, screenH)
+                                    val bos = ByteArrayOutputStream()
+                                    scaled.compress(Bitmap.CompressFormat.JPEG, SOM_JPEG_QUALITY, bos)
+                                    base64Result = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+                                }
                             }
-                        } catch (_: Exception) {}
-                        latch.countDown()
+                        } catch (_: Exception) {
+                            failCode = -2
+                        } finally {
+                            try { hw?.recycle() } catch (_: Exception) {}
+                            try { sw?.recycle() } catch (_: Exception) {}
+                            try { scaled?.recycle() } catch (_: Exception) {}
+                            if (wasVisible) setOverlayVisibilitySync(true)
+                            latch.countDown()
+                        }
                     }
+
                     override fun onFailure(errorCode: Int) {
+                        failCode = errorCode
+                        // API 34+ ERROR_TAKE_SCREENSHOT_SECURE_WINDOW == 6
+                        if (Build.VERSION.SDK_INT >= 34 && errorCode == 6) {
+                            isSecure = true
+                        }
+                        if (wasVisible) setOverlayVisibilitySync(true)
                         latch.countDown()
                     }
                 }
             )
-            latch.await(1800L, TimeUnit.MILLISECONDS)
-        } catch (_: Exception) {}
-        return result
+            latch.await(2500L, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            failCode = -3
+        } finally {
+            if (wasVisible) {
+                mainHandler.post {
+                    try { overlayView?.visibility = View.VISIBLE } catch (_: Exception) {}
+                }
+            }
+        }
+
+        return ScreenshotCaptureResult(
+            base64 = base64Result,
+            visualHash = visualHash,
+            isSecureBlack = isSecure,
+            failureCode = failCode
+        )
+    }
+
+    private fun drawSomBadgesOnBitmap(
+        bitmap: Bitmap,
+        nodes: List<SomNode>,
+        screenW: Int,
+        screenH: Int
+    ) {
+        if (nodes.isEmpty()) return
+        val canvas = Canvas(bitmap)
+        val scaleX = bitmap.width.toFloat() / screenW.coerceAtLeast(1).toFloat()
+        val scaleY = bitmap.height.toFloat() / screenH.coerceAtLeast(1).toFloat()
+
+        val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.0f
+        }
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.WHITE
+            strokeWidth = 1.5f
+        }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 18f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val placedBadges = ArrayList<RectF>()
+        val fm = textPaint.fontMetrics
+
+        for (n in nodes) {
+            val l = (n.left * scaleX).coerceIn(0f, bitmap.width - 2f)
+            val t = (n.top * scaleY).coerceIn(0f, bitmap.height - 2f)
+            val r = (n.right * scaleX).coerceIn(l + 2f, bitmap.width.toFloat())
+            val b = (n.bottom * scaleY).coerceIn(t + 2f, bitmap.height.toFloat())
+
+            val color = when {
+                n.editable -> Color.parseColor("#E60077B6")
+                n.scrollable || n.checkable -> Color.parseColor("#E67B2CBF")
+                else -> Color.parseColor("#E6D90429")
+            }
+            boxPaint.color = color
+            bgPaint.color = color
+            canvas.drawRect(l, t, r, b, boxPaint)
+
+            val label = n.id.toString()
+            val textW = textPaint.measureText(label)
+            val badgeW = (textW + 12f).coerceAtLeast(24f)
+            val badgeH = 22f
+            var bx = l.coerceIn(0f, (bitmap.width - badgeW).coerceAtLeast(0f))
+            var by = (t - 2f).coerceIn(0f, (bitmap.height - badgeH).coerceAtLeast(0f))
+
+            var rect = RectF(bx, by, bx + badgeW, by + badgeH)
+            var tries = 0
+            while (tries < 4 && placedBadges.any { RectF.intersects(it, rect) }) {
+                by = (by + badgeH + 2f).coerceAtMost((bitmap.height - badgeH).coerceAtLeast(0f))
+                if (by + badgeH >= bitmap.height - 1f) {
+                    bx = (bx + badgeW + 2f).coerceAtMost((bitmap.width - badgeW).coerceAtLeast(0f))
+                }
+                rect = RectF(bx, by, bx + badgeW, by + badgeH)
+                tries++
+            }
+            placedBadges.add(rect)
+            canvas.drawRoundRect(rect, 6f, 6f, bgPaint)
+            canvas.drawRoundRect(rect, 6f, 6f, borderPaint)
+            val baseline = rect.centerY() - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(label, rect.centerX(), baseline, textPaint)
+        }
+    }
+
+    private fun waitForScreenToSettle(actionStartMs: Long, minSettleMs: Long, maxWaitMs: Long) {
+        val deadline = actionStartMs + maxWaitMs
+        var sawWindowEvent = false
+        var sawAnyEvent = false
+
+        while (!stopFlag.get()) {
+            val now = SystemClock.elapsedRealtime()
+            if (lastWindowChangeMs > actionStartMs) {
+                sawWindowEvent = true
+                sawAnyEvent = true
+                break
+            }
+            if (lastContentChangeMs > actionStartMs) {
+                sawAnyEvent = true
+                break
+            }
+            if (now >= actionStartMs + minSettleMs || now >= deadline) break
+            synchronized(uiEventMonitor) {
+                try { uiEventMonitor.wait(60L) } catch (_: InterruptedException) {}
+            }
+        }
+
+        if (stopFlag.get()) return
+        val extraSettleMs = when {
+            sawWindowEvent -> 750L
+            sawAnyEvent -> 600L
+            else -> 250L
+        }
+        val settleUntil = (SystemClock.elapsedRealtime() + extraSettleMs).coerceAtMost(deadline)
+        while (!stopFlag.get() && SystemClock.elapsedRealtime() < settleUntil) {
+            val remaining = (settleUntil - SystemClock.elapsedRealtime()).coerceIn(1L, 80L)
+            synchronized(uiEventMonitor) {
+                try { uiEventMonitor.wait(remaining) } catch (_: InterruptedException) {}
+            }
+        }
+    }
+
+    private fun sleepInterruptible(ms: Long) {
+        val end = SystemClock.elapsedRealtime() + ms
+        while (!stopFlag.get() && SystemClock.elapsedRealtime() < end) {
+            val slice = (end - SystemClock.elapsedRealtime()).coerceIn(1L, 80L)
+            try { Thread.sleep(slice) } catch (_: InterruptedException) { break }
+        }
     }
 
     private fun performTap(x: Int, y: Int, durationMs: Long = 55L) {
         showTapRipple(x, y)
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
+        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    private fun performDoubleTap(x: Int, y: Int) {
+        showTapRipple(x, y)
+        val p1 = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        val s1 = GestureDescription.StrokeDescription(p1, 0L, 45L)
+        val p2 = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        val s2 = GestureDescription.StrokeDescription(p2, 110L, 45L)
+        dispatchGesture(
+            GestureDescription.Builder().addStroke(s1).addStroke(s2).build(),
+            null,
+            null
+        )
+    }
+
+    private fun performCustomSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long = 260L) {
+        val path = Path().apply {
+            moveTo(x1.toFloat(), y1.toFloat())
+            lineTo(x2.toFloat(), y2.toFloat())
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
@@ -1917,9 +2433,7 @@ class OzayAccessibilityService : AccessibilityService() {
             "left" -> listOf(w * 0.82f, h * 0.5f, w * 0.18f, h * 0.5f)
             else -> listOf(w * 0.18f, h * 0.5f, w * 0.82f, h * 0.5f)
         }
-        val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, 210L)
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        performCustomSwipe(x1.toInt(), y1.toInt(), x2.toInt(), y2.toInt(), 240L)
     }
 
     private fun performTypeOnNode(target: AccessibilityNodeInfo, text: String, submit: Boolean): Boolean {
@@ -1935,7 +2449,7 @@ class OzayAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {}
         }
         if (submit) {
-            Thread.sleep(160L)
+            sleepInterruptible(160L)
             pressEnterOnFocused()
         }
         return ok
@@ -1945,6 +2459,19 @@ class OzayAccessibilityService : AccessibilityService() {
         val root = getActiveAppRootNode() ?: return
         val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root) ?: return
         performTypeOnNode(target, text, submit)
+    }
+
+    private fun clearTargetOrFocusedText(targetSom: SomNode?): Boolean {
+        val root = getActiveAppRootNode() ?: return false
+        val targetNode = if (targetSom != null) {
+            findNodeAtCoords(root, targetSom.centerX, targetSom.centerY, preferEditable = true)
+        } else {
+            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
+        } ?: return false
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+        }
+        return targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
 
     private fun pressEnterOnFocused() {
@@ -1980,6 +2507,326 @@ class OzayAccessibilityService : AccessibilityService() {
         return null
     }
 
+    private fun findSomNodeAt(nodes: List<SomNode>, px: Int, py: Int): SomNode? {
+        return nodes
+            .filter { px in it.left..it.right && py in it.top..it.bottom }
+            .minByOrNull { (it.right - it.left).toLong() * (it.bottom - it.top).toLong() }
+    }
+
+    private fun findNodeAtCoords(
+        root: AccessibilityNodeInfo,
+        px: Int,
+        py: Int,
+        preferEditable: Boolean = false
+    ): AccessibilityNodeInfo? {
+        var best: AccessibilityNodeInfo? = null
+        var bestArea = Long.MAX_VALUE
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            if (node.packageName?.toString() == packageName) return
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r.contains(px, py) && r.width() > 4 && r.height() > 4) {
+                val area = r.width().toLong() * r.height().toLong()
+                val matchesPref = !preferEditable || node.isEditable
+                if (matchesPref && area <= bestArea) {
+                    best = node
+                    bestArea = area
+                }
+            }
+            for (i in 0 until node.childCount) walk(node.getChild(i))
+        }
+        walk(root)
+        return best
+    }
+
+    private fun confirmIfSensitiveTap(
+        somNode: SomNode?,
+        px: Int,
+        py: Int,
+        pkg: String,
+        act: AgentAction
+    ): Boolean {
+        val label = somNode?.label.orEmpty()
+        val resId = somNode?.resId.orEmpty()
+        val reason = SensitiveActionGuard.getSensitiveReason(label, resId, pkg, act.confirmRequired)
+            ?: return true
+        val desc = act.confirmText.ifBlank {
+            if (label.isNotBlank()) "'$label' işlemine devam edilsin mi?" else "Bu hassas işleme devam edilsin mi?"
+        }
+        return requestUserConfirmation("$reason: $desc", "Onayla")
+    }
+
+    private fun executeSetVolume(streamName: String, mode: String, level: Int): String {
+        val am = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return "Ses yöneticisi kullanılamıyor."
+        val streamType = when (streamName) {
+            "ring", "zil" -> AudioManager.STREAM_RING
+            "alarm" -> AudioManager.STREAM_ALARM
+            "notification", "bildirim" -> AudioManager.STREAM_NOTIFICATION
+            else -> AudioManager.STREAM_MUSIC
+        }
+        val label = when (streamType) {
+            AudioManager.STREAM_RING -> "Zil"
+            AudioManager.STREAM_ALARM -> "Alarm"
+            AudioManager.STREAM_NOTIFICATION -> "Bildirim"
+            else -> "Medya"
+        }
+        return try {
+            val maxVol = am.getStreamMaxVolume(streamType).coerceAtLeast(1)
+            val minVol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                am.getStreamMinVolume(streamType)
+            } else {
+                0
+            }
+            val curVol = am.getStreamVolume(streamType)
+            val step = (maxVol / 5).coerceAtLeast(1)
+            val targetVol = when {
+                mode == "mute" || mode == "sessiz" -> minVol
+                mode == "unmute" || mode == "ac" -> (maxVol / 2).coerceAtLeast(minVol + 1)
+                mode == "up" || mode == "artir" -> (curVol + step).coerceAtMost(maxVol)
+                mode == "down" || mode == "azalt" -> (curVol - step).coerceAtLeast(minVol)
+                level in 0..100 -> (minVol + ((maxVol - minVol) * level) / 100).coerceIn(minVol, maxVol)
+                else -> curVol
+            }
+            am.setStreamVolume(streamType, targetVol, AudioManager.FLAG_SHOW_UI)
+            val pct = (((targetVol - minVol).toFloat() / (maxVol - minVol).coerceAtLeast(1)) * 100f).roundToInt()
+            "$label sesi %$pct olarak ayarlandı."
+        } catch (_: SecurityException) {
+            "Rahatsız Etme izni nedeniyle $label sesi değiştirilemedi."
+        } catch (e: Exception) {
+            "Ses ayarlanamadı: ${e.message?.take(40)}"
+        }
+    }
+
+    private fun executeToggleFlashlight(state: String): String {
+        val cm = cameraManager ?: (getSystemService(CAMERA_SERVICE) as? CameraManager)?.also {
+            cameraManager = it
+        } ?: return "Kamera servisi bulunamadı."
+        val camId = rearFlashCameraId ?: return "Bu cihazda el feneri bulunamadı."
+        val targetOn = when (state.lowercase(Locale.ROOT).trim()) {
+            "on", "ac", "open", "true" -> true
+            "off", "kapat", "close", "false" -> false
+            else -> !isTorchOn
+        }
+        return try {
+            cm.setTorchMode(camId, targetOn)
+            isTorchOn = targetOn
+            if (targetOn) "El feneri açıldı." else "El feneri kapatıldı."
+        } catch (_: Exception) {
+            "El feneri kontrol edilemedi (kamera kullanımda olabilir)."
+        }
+    }
+
+    private fun executeMediaControl(command: String): String {
+        val am = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return "Ses yöneticisi yok."
+        val keyCode = when (command.lowercase(Locale.ROOT).trim()) {
+            "next", "sonraki" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "previous", "prev", "onceki" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            "play", "oynat" -> KeyEvent.KEYCODE_MEDIA_PLAY
+            "pause", "duraklat" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+            "stop", "durdur" -> KeyEvent.KEYCODE_MEDIA_STOP
+            else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        }
+        return try {
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+            when (keyCode) {
+                KeyEvent.KEYCODE_MEDIA_NEXT -> "Sonraki parçaya geçildi."
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> "Önceki parçaya geçildi."
+                KeyEvent.KEYCODE_MEDIA_PLAY -> "Medya oynatılıyor."
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> "Medya duraklatıldı."
+                KeyEvent.KEYCODE_MEDIA_STOP -> "Medya durduruldu."
+                else -> "Oynat / duraklat gönderildi."
+            }
+        } catch (_: Exception) {
+            "Medya komutu gönderilemedi."
+        }
+    }
+
+    private fun executeOpenSettings(setting: String): Boolean {
+        val key = TurkishText.foldTrWords(setting)
+        val action = when {
+            key == "internet panel" || key == "internet_panel" ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Settings.Panel.ACTION_INTERNET_CONNECTIVITY else Settings.ACTION_WIFI_SETTINGS
+            key == "volume panel" || key == "volume_panel" || key == "ses paneli" ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Settings.Panel.ACTION_VOLUME else Settings.ACTION_SOUND_SETTINGS
+            key.contains("wifi") || key.contains("wi fi") -> Settings.ACTION_WIFI_SETTINGS
+            key.contains("bluetooth") -> Settings.ACTION_BLUETOOTH_SETTINGS
+            key.contains("display") || key.contains("ekran") -> Settings.ACTION_DISPLAY_SETTINGS
+            key.contains("sound") || key.contains("ses") -> Settings.ACTION_SOUND_SETTINGS
+            key.contains("battery") || key.contains("pil") -> Settings.ACTION_BATTERY_SAVER_SETTINGS
+            key.contains("app") || key.contains("uygulama") -> Settings.ACTION_APPLICATION_SETTINGS
+            key.contains("location") || key.contains("konum") -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            key.contains("airplane") || key.contains("ucak") -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+            key.contains("nfc") -> Settings.ACTION_NFC_SETTINGS
+            key.contains("dnd") || key.contains("rahatsiz") -> Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS
+            key.contains("accessibility") || key.contains("erisilebilirlik") -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+            else -> Settings.ACTION_SETTINGS
+        }
+        return try {
+            startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
+    private fun executeSetAlarm(hour: Int, minute: Int, label: String): String {
+        if (hour !in 0..23 || minute !in 0..59) {
+            return "Geçerli bir alarm saati (0-23 saat, 0-59 dakika) belirtilmedi."
+        }
+        return try {
+            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                putExtra(AlarmClock.EXTRA_HOUR, hour)
+                putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                if (label.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            String.format(Locale.ROOT, "%02d:%02d alarmı açıldı.", hour, minute)
+        } catch (_: Exception) {
+            "Alarm uygulaması açılamadı."
+        }
+    }
+
+    private fun executeSetTimer(seconds: Int, label: String): String {
+        if (seconds <= 0) {
+            return "Geçerli bir sayaç süresi belirtilmedi."
+        }
+        return try {
+            val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+                if (label.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            "$seconds saniyelik sayaç başlatıldı."
+        } catch (_: Exception) {
+            "Sayaç açılamadı."
+        }
+    }
+
+    private fun executeSmsSend(contactQuery: String, message: String, autoSend: Boolean): String {
+        val (cancelledDuringPick, candidate) = resolveContactCandidate(contactQuery)
+        if (cancelledDuringPick) return "CANCELLED"
+        if (candidate == null) return "NOT_FOUND"
+
+        val last4 = ContactMatcher.formatLast4(candidate.rawPhone)
+        val prompt = if (message.isNotBlank()) {
+            "${candidate.displayName} ($last4) → SMS: '$message' gönderilsin mi?"
+        } else {
+            "${candidate.displayName} ($last4) SMS ekranı açılsın mı?"
+        }
+        if (!requestUserConfirmation(prompt, if (message.isNotBlank()) "Gönder" else "Aç")) {
+            return "CANCELLED"
+        }
+
+        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(candidate.rawPhone)}")).apply {
+            if (message.isNotBlank()) putExtra("sms_body", message)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            startActivity(intent)
+            if (message.isNotBlank() && autoSend) {
+                waitForPackages(
+                    setOf(
+                        "com.google.android.apps.messaging",
+                        "com.samsung.android.messaging",
+                        "com.android.mms"
+                    ),
+                    1800L
+                )
+                val deadline = SystemClock.elapsedRealtime() + 2200L
+                while (SystemClock.elapsedRealtime() < deadline && !stopFlag.get()) {
+                    if (tapSmsSendButton()) {
+                        return "${candidate.displayName} kişisine SMS gönderildi!"
+                    }
+                    sleepInterruptible(300L)
+                }
+                "${candidate.displayName} SMS ekranı açıldı; gönder butonuna basabilirsin."
+            } else {
+                "${candidate.displayName} SMS ekranı açıldı."
+            }
+        } catch (_: Exception) {
+            "SMS uygulaması açılamadı."
+        }
+    }
+
+    private fun tapSmsSendButton(): Boolean {
+        val root = getActiveAppRootNode() ?: return false
+        val btn = findNodeRecursive(root) { node ->
+            if (node.packageName?.toString() == packageName) return@findNodeRecursive false
+            val id = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
+            val desc = TurkishText.foldTrWords(node.contentDescription?.toString().orEmpty())
+            val txt = TurkishText.foldTrWords(node.text?.toString().orEmpty())
+            id.endsWith(":id/send_message_button_icon") ||
+                id.endsWith(":id/send_button") ||
+                id.endsWith(":id/send") ||
+                desc == "gonder" || desc == "send" || desc == "sms gonder" ||
+                txt == "gonder" || txt == "sms gonder"
+        } ?: return false
+        return tapNodeOrBounds(btn)
+    }
+
+    private fun takeAndSaveScreenshot(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        val wasVisible = overlayView?.visibility == View.VISIBLE
+        if (wasVisible) {
+            setOverlayVisibilitySync(false)
+            sleepInterruptible(80L)
+        }
+        return try {
+            val ok = performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+            sleepInterruptible(260L)
+            ok
+        } finally {
+            if (wasVisible) setOverlayVisibilitySync(true)
+        }
+    }
+
+    private fun buildShortActionDesc(act: AgentAction): String = when (act.action) {
+        "tap_id" -> "Öğe [${act.id}] tıklanıyor..."
+        "tap_xy" -> "(${act.x},${act.y}) dokunuluyor..."
+        "long_press_id" -> "Öğe [${act.id}] uzun basılıyor..."
+        "long_press_xy" -> "(${act.x},${act.y}) uzun basılıyor..."
+        "double_tap_xy" -> "(${act.x},${act.y}) çift dokunuluyor..."
+        "tap_and_type" -> "Metin yazılıyor..."
+        "type_text" -> "Metin giriliyor..."
+        "clear_text" -> "Metin temizleniyor..."
+        "press_enter" -> "Enter gönderiliyor..."
+        "swipe" -> "Ekran kaydırılıyor..."
+        "scroll_and_find" -> "'${act.text.ifBlank { act.query }.take(18)}' aranıyor..."
+        "open_app" -> "${act.app} açılıyor..."
+        "open_url" -> "Bağlantı açılıyor..."
+        "search_in_app" -> "${act.app} içinde aranıyor..."
+        "open_settings" -> "Ayarlar açılıyor..."
+        "quick_settings" -> "Hızlı ayarlar açılıyor..."
+        "notifications" -> "Bildirimler açılıyor..."
+        "toggle_flashlight" -> "El feneri değiştiriliyor..."
+        "set_volume" -> "Ses ayarlanıyor..."
+        "media_control" -> "Medya kontrol ediliyor..."
+        "set_alarm" -> "Alarm kuruluyor..."
+        "set_timer" -> "Sayaç kuruluyor..."
+        "save_screenshot" -> "Ekran görüntüsü alınıyor..."
+        "lock_screen" -> "Ekran kilitleniyor..."
+        "whatsapp_send" -> "WhatsApp hazırlanıyor..."
+        "sms_send" -> "SMS hazırlanıyor..."
+        "call_contact" -> "Arama hazırlanıyor..."
+        "ask_user" -> "Bilgi bekleniyor..."
+        "back" -> "Geri gidiliyor..."
+        "home" -> "Ana ekrana dönülüyor..."
+        "recents" -> "Son uygulamalar açılıyor..."
+        "wait" -> "Ekran bekleniyor..."
+        else -> act.action
+    }
+
     private fun runGoal(goal: String) {
         if (running.getAndSet(true)) return
         stopFlag.set(false)
@@ -1987,43 +2834,300 @@ class OzayAccessibilityService : AccessibilityService() {
 
         worker.execute {
             val history = mutableListOf<String>()
-            var forceVisionNext = false
-            var lastUiSig = ""
+            val loopGuard = LoopGuard()
+            var lastActionDesc = ""
             try {
                 val cleanGoal = TurkishText.fixSpeechTypos(TurkishText.resolveSelfCorrection(goal))
                 if (cleanGoal != goal) setStatus("⚡ $cleanGoal", "#38BDF8")
                 if (tryInstantLocalCommand(cleanGoal)) return@execute
 
-                val dm = resources.displayMetrics
-                val alwaysVision = GeminiAgentClient.isAlwaysVision(this)
-
-                for (step in 1..12) {
+                for (step in 1..MAX_AGENT_STEPS) {
                     if (stopFlag.get()) break
-                    val (ui, nodeCount) = collectUiSummary()
-                    val pkg = getActiveAppRootNode()?.packageName?.toString() ?: "bilinmiyor"
-                    val screenInfo = "${dm.widthPixels}x${dm.heightPixels} paket=$pkg"
-                    val uiSig = "${pkg}_${nodeCount}_${ui.hashCode()}"
-                    val stuck = step > 1 && uiSig == lastUiSig
-                    lastUiSig = uiSig
 
-                    val needShot = alwaysVision || forceVisionNext || nodeCount < 6 || stuck
-                    forceVisionNext = false
+                    // 1. OBSERVE: fresh UI tree + fresh 720p SoM screenshot every step
+                    setStatus("Adım $step/$MAX_AGENT_STEPS · Ekran inceleniyor...", "#A78BFA")
+                    val obs = collectSomObservation()
+                    val shot = captureSomScreenshot(obs.nodes, obs.screenWidth, obs.screenHeight)
 
-                    setStatus(if (needShot) "👁 $step/12 · Görsel analiz..." else "⚡ $step/12 · Düşünüyor...", "#A78BFA")
-                    val shot = if (needShot) captureScreenshotBase64() else null
-                    val act = GeminiAgentClient.requestNextAction(this, cleanGoal, screenInfo, ui, history, shot)
+                    val secureWarning = if (shot.isSecureBlack) {
+                        "FLAG_SECURE korumalı ekran — görüntü alınamadı, sadece UI düğüm listesini kullan."
+                    } else null
+                    if (shot.isSecureBlack) {
+                        setStatus("Adım $step/$MAX_AGENT_STEPS · 🔒 Güvenli ekran", "#FBBF24")
+                        if (obs.nodes.isEmpty() && obs.passiveTexts.isEmpty()) {
+                            setStatus("🔒 Güvenli ekran nedeniyle okunamıyor", "#F59E0B")
+                            break
+                        }
+                    }
 
-                    if (act.needVision) {
-                        forceVisionNext = true
-                        history.add("Adım $step: görsel istendi")
+                    val screenSig = "${obs.activePackage}|${obs.uiHash}|${shot.visualHash}"
+                    loopGuard.observeScreen(screenSig)
+                    val loopWarning = loopGuard.buildStuckWarning(lastActionDesc)
+
+                    val screenInfo = "${obs.screenWidth}x${obs.screenHeight} paket=${obs.activePackage} (koordinatlar 0..1000 normalize)"
+
+                    // 2. THINK: Ask Gemini with image + SoM node list + history + warnings
+                    val act = GeminiAgentClient.requestNextAction(
+                        ctx = this,
+                        goal = cleanGoal,
+                        step = step,
+                        maxSteps = MAX_AGENT_STEPS,
+                        screenInfo = screenInfo,
+                        uiSummary = obs.uiSummaryText,
+                        history = history,
+                        screenshotBase64 = shot.base64,
+                        loopWarning = loopWarning,
+                        secureScreenWarning = secureWarning
+                    )
+
+                    val actionSig = "${act.action}:${act.id}:${act.x / 15}:${act.y / 15}:${act.direction}:${act.text.take(16)}:${act.app}"
+                    if (loopGuard.shouldBlockRepeatedAction(actionSig)) {
+                        history.add("Adım $step: aynı aksiyon ($actionSig) takılma nedeniyle engellendi")
+                        if (loopGuard.unchangedCount >= 4) {
+                            setStatus("⚠ Ekran değişmediği için durduruldu", "#F59E0B")
+                            break
+                        }
                         continue
                     }
+                    loopGuard.recordAction(actionSig)
 
-                    if (act.speak.isNotBlank() && act.action != "whatsapp_send" && act.action != "call_contact") {
-                        setStatus("✦ ${act.speak}", "#38BDF8")
+                    val desc = act.speak.ifBlank { buildShortActionDesc(act) }
+                    lastActionDesc = desc
+                    if (act.action !in setOf("whatsapp_send", "sms_send", "call_contact", "ask_user")) {
+                        setStatus("Adım $step/$MAX_AGENT_STEPS · $desc", "#38BDF8")
                     }
 
+                    // 3. ACT + RE-OBSERVE settle timing
+                    val actionStartMs = SystemClock.elapsedRealtime()
+                    var minSettleMs = 800L
+                    var maxWaitMs = 1200L
+
                     when (act.action) {
+                        "tap_id" -> {
+                            val node = obs.nodes.firstOrNull { it.id == act.id }
+                            if (node != null) {
+                                if (!confirmIfSensitiveTap(node, node.centerX, node.centerY, obs.activePackage, act)) {
+                                    setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                                    break
+                                }
+                                performTap(node.centerX, node.centerY)
+                                history.add("Adım $step: tap_id([${act.id}] '${node.label.take(20)}') ok")
+                            } else {
+                                history.add("Adım $step: tap_id([${act.id}]) bulunamadı")
+                                minSettleMs = 300L
+                                maxWaitMs = 500L
+                            }
+                        }
+                        "tap_xy" -> {
+                            val px = NormalizedCoords.toPixelX(act.x, obs.screenWidth)
+                            val py = NormalizedCoords.toPixelY(act.y, obs.screenHeight)
+                            val hitNode = findSomNodeAt(obs.nodes, px, py)
+                            if (!confirmIfSensitiveTap(hitNode, px, py, obs.activePackage, act)) {
+                                setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                                break
+                            }
+                            performTap(px, py)
+                            history.add("Adım $step: tap_xy(${act.x},${act.y}) ok")
+                        }
+                        "long_press_id" -> {
+                            val node = obs.nodes.firstOrNull { it.id == act.id }
+                            if (node != null) {
+                                if (!confirmIfSensitiveTap(node, node.centerX, node.centerY, obs.activePackage, act)) {
+                                    setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                                    break
+                                }
+                                performTap(node.centerX, node.centerY, 600L)
+                                history.add("Adım $step: long_press_id([${act.id}]) ok")
+                            } else {
+                                history.add("Adım $step: long_press_id([${act.id}]) bulunamadı")
+                                minSettleMs = 300L
+                                maxWaitMs = 500L
+                            }
+                        }
+                        "long_press_xy" -> {
+                            val px = NormalizedCoords.toPixelX(act.x, obs.screenWidth)
+                            val py = NormalizedCoords.toPixelY(act.y, obs.screenHeight)
+                            val hitNode = findSomNodeAt(obs.nodes, px, py)
+                            if (!confirmIfSensitiveTap(hitNode, px, py, obs.activePackage, act)) {
+                                setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                                break
+                            }
+                            performTap(px, py, 600L)
+                            history.add("Adım $step: long_press_xy(${act.x},${act.y}) ok")
+                        }
+                        "double_tap_xy" -> {
+                            val px = NormalizedCoords.toPixelX(act.x, obs.screenWidth)
+                            val py = NormalizedCoords.toPixelY(act.y, obs.screenHeight)
+                            val hitNode = findSomNodeAt(obs.nodes, px, py)
+                            if (!confirmIfSensitiveTap(hitNode, px, py, obs.activePackage, act)) {
+                                setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                                break
+                            }
+                            performDoubleTap(px, py)
+                            history.add("Adım $step: double_tap_xy(${act.x},${act.y}) ok")
+                        }
+                        "tap_and_type" -> {
+                            val node = if (act.id > 0) obs.nodes.firstOrNull { it.id == act.id } else null
+                            val px = node?.centerX ?: NormalizedCoords.toPixelX(act.x, obs.screenWidth)
+                            val py = node?.centerY ?: NormalizedCoords.toPixelY(act.y, obs.screenHeight)
+                            if (act.confirmRequired && !confirmIfSensitiveTap(node, px, py, obs.activePackage, act)) {
+                                setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                                break
+                            }
+                            performTap(px, py)
+                            sleepInterruptible(260L)
+                            performType(act.text, act.submit)
+                            history.add("Adım $step: tap_and_type(id=${act.id},'${act.text.take(20)}',submit=${act.submit})")
+                            minSettleMs = 800L
+                            maxWaitMs = 1200L
+                        }
+                        "type_text" -> {
+                            performType(act.text, act.submit)
+                            history.add("Adım $step: type_text('${act.text.take(24)}',submit=${act.submit})")
+                        }
+                        "clear_text" -> {
+                            val node = if (act.id > 0) obs.nodes.firstOrNull { it.id == act.id } else null
+                            val ok = clearTargetOrFocusedText(node)
+                            history.add("Adım $step: clear_text=${if (ok) "ok" else "hata"}")
+                            minSettleMs = 500L
+                            maxWaitMs = 800L
+                        }
+                        "press_enter" -> {
+                            pressEnterOnFocused()
+                            history.add("Adım $step: press_enter")
+                        }
+                        "swipe" -> {
+                            if (act.x1 in 0..1000 && act.y1 in 0..1000 && act.x2 in 0..1000 && act.y2 in 0..1000) {
+                                performCustomSwipe(
+                                    NormalizedCoords.toPixelX(act.x1, obs.screenWidth),
+                                    NormalizedCoords.toPixelY(act.y1, obs.screenHeight),
+                                    NormalizedCoords.toPixelX(act.x2, obs.screenWidth),
+                                    NormalizedCoords.toPixelY(act.y2, obs.screenHeight)
+                                )
+                                history.add("Adım $step: swipe(${act.x1},${act.y1}->${act.x2},${act.y2})")
+                            } else {
+                                performSwipe(act.direction)
+                                history.add("Adım $step: swipe(${act.direction})")
+                            }
+                            minSettleMs = 700L
+                            maxWaitMs = 1100L
+                        }
+                        "scroll_and_find" -> {
+                            val target = act.text.ifBlank { act.query }.ifBlank { act.contact }
+                            val hitLabel = scrollAndFindAndTap(target, act.direction, 5)
+                            history.add("Adım $step: scroll_and_find('$target')=${if (hitLabel != null) "bulundu($hitLabel)" else "bulunamadı"}")
+                            minSettleMs = 700L
+                            maxWaitMs = 1200L
+                        }
+                        "wait" -> {
+                            sleepInterruptible(act.durationMs.coerceIn(200L, 5000L))
+                            history.add("Adım $step: wait(${act.durationMs}ms)")
+                            continue
+                        }
+                        "back" -> {
+                            performGlobalAction(GLOBAL_ACTION_BACK)
+                            history.add("Adım $step: back")
+                            minSettleMs = 650L
+                            maxWaitMs = 1000L
+                        }
+                        "home" -> {
+                            performGlobalAction(GLOBAL_ACTION_HOME)
+                            history.add("Adım $step: home")
+                            minSettleMs = 900L
+                            maxWaitMs = 1500L
+                        }
+                        "recents" -> {
+                            performGlobalAction(GLOBAL_ACTION_RECENTS)
+                            history.add("Adım $step: recents")
+                            minSettleMs = 700L
+                            maxWaitMs = 1100L
+                        }
+                        "notifications" -> {
+                            performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+                            history.add("Adım $step: notifications")
+                            minSettleMs = 700L
+                            maxWaitMs = 1100L
+                        }
+                        "quick_settings" -> {
+                            performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+                            history.add("Adım $step: quick_settings")
+                            minSettleMs = 800L
+                            maxWaitMs = 1200L
+                        }
+                        "lock_screen" -> {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                                setStatus("✓ Ekran kilitlendi", "#34D399")
+                                break
+                            } else {
+                                history.add("Adım $step: lock_screen desteklenmiyor (API<28)")
+                            }
+                        }
+                        "save_screenshot" -> {
+                            val ok = takeAndSaveScreenshot()
+                            history.add("Adım $step: save_screenshot=${if (ok) "ok" else "hata"}")
+                            minSettleMs = 700L
+                            maxWaitMs = 1100L
+                        }
+                        "set_volume" -> {
+                            val res = executeSetVolume(act.stream, act.mode, act.level)
+                            history.add("Adım $step: set_volume($res)")
+                            minSettleMs = 500L
+                            maxWaitMs = 800L
+                        }
+                        "toggle_flashlight" -> {
+                            val res = executeToggleFlashlight(act.state)
+                            history.add("Adım $step: toggle_flashlight($res)")
+                            minSettleMs = 350L
+                            maxWaitMs = 600L
+                        }
+                        "media_control" -> {
+                            val res = executeMediaControl(act.command)
+                            history.add("Adım $step: media_control($res)")
+                            minSettleMs = 450L
+                            maxWaitMs = 800L
+                        }
+                        "open_settings" -> {
+                            val ok = executeOpenSettings(act.setting)
+                            history.add("Adım $step: open_settings(${act.setting})=${if (ok) "ok" else "hata"}")
+                            minSettleMs = 1000L
+                            maxWaitMs = 1500L
+                        }
+                        "open_app" -> {
+                            val ok = launchAppByName(act.app)
+                            history.add("Adım $step: open_app(${act.app})=${if (ok) "ok" else "bulunamadı"}")
+                            minSettleMs = if (ok) 1100L else 350L
+                            maxWaitMs = if (ok) 1500L else 600L
+                        }
+                        "open_url" -> {
+                            try {
+                                val u = if (act.url.startsWith("http")) act.url else "https://${act.url}"
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                history.add("Adım $step: open_url($u)")
+                                minSettleMs = 1100L
+                                maxWaitMs = 1500L
+                            } catch (_: Exception) {
+                                history.add("Adım $step: open_url hata")
+                            }
+                        }
+                        "search_in_app" -> {
+                            val ok = executeSearchInApp(act.app, act.query.ifBlank { act.text }, act.play)
+                            history.add("Adım $step: search_in_app(${act.app}, '${act.query}')=${if (ok) "ok" else "hata"}")
+                            minSettleMs = 1100L
+                            maxWaitMs = 1500L
+                        }
+                        "set_alarm" -> {
+                            val res = executeSetAlarm(act.hour, act.minute, act.label)
+                            history.add("Adım $step: set_alarm($res)")
+                            minSettleMs = 900L
+                            maxWaitMs = 1400L
+                        }
+                        "set_timer" -> {
+                            val res = executeSetTimer(act.seconds, act.label)
+                            history.add("Adım $step: set_timer($res)")
+                            minSettleMs = 900L
+                            maxWaitMs = 1400L
+                        }
                         "whatsapp_send" -> {
                             val res = executeWhatsAppSend(act.contact.ifBlank { act.query }, act.text, act.autoSend)
                             when (res) {
@@ -2033,7 +3137,27 @@ class OzayAccessibilityService : AccessibilityService() {
                                 }
                                 "NOT_FOUND_IN_WA" -> {
                                     history.add("Adım $step: whatsapp_send(${act.contact}) listede bulunamadı, arama çubuğuyla ara")
-                                    Thread.sleep(450L)
+                                    minSettleMs = 600L
+                                    maxWaitMs = 900L
+                                }
+                                else -> {
+                                    setStatus("✓ $res", "#34D399")
+                                    speak(res)
+                                    break
+                                }
+                            }
+                        }
+                        "sms_send" -> {
+                            val res = executeSmsSend(act.contact.ifBlank { act.query }, act.text, act.autoSend)
+                            when (res) {
+                                "CANCELLED" -> {
+                                    setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                                    break
+                                }
+                                "NOT_FOUND" -> {
+                                    history.add("Adım $step: sms_send(${act.contact}) rehberde bulunamadı")
+                                    minSettleMs = 500L
+                                    maxWaitMs = 800L
                                 }
                                 else -> {
                                     setStatus("✓ $res", "#34D399")
@@ -2052,7 +3176,8 @@ class OzayAccessibilityService : AccessibilityService() {
                                 "NOT_FOUND" -> {
                                     launchAppByName("telefon")
                                     history.add("Adım $step: rehberde bulunamadı, Telefon uygulaması açıldı")
-                                    Thread.sleep(700L)
+                                    minSettleMs = 1000L
+                                    maxWaitMs = 1500L
                                 }
                                 else -> {
                                     setStatus("✓ $res", "#34D399")
@@ -2061,87 +3186,15 @@ class OzayAccessibilityService : AccessibilityService() {
                                 }
                             }
                         }
-                        "search_in_app" -> {
-                            val ok = executeSearchInApp(act.app, act.query.ifBlank { act.text }, act.play)
-                            history.add("Adım $step: search_in_app(${act.app}, '${act.query}')=${if (ok) "ok" else "hata"}")
-                            Thread.sleep(800L)
-                        }
-                        "scroll_and_find" -> {
-                            val target = act.text.ifBlank { act.query }.ifBlank { act.contact }
-                            val hitLabel = scrollAndFindAndTap(target, act.direction, 5)
-                            history.add("Adım $step: scroll_and_find('$target')=${if (hitLabel != null) "bulundu($hitLabel) ve tıklandı" else "bulunamadı"}")
-                            Thread.sleep(450L)
-                        }
-                        "open_app" -> {
-                            val ok = launchAppByName(act.app)
-                            history.add("Adım $step: open_app(${act.app})=${if (ok) "ok" else "bulunamadı"}")
-                            Thread.sleep(if (ok) 800L else 350L)
-                        }
-                        "open_url" -> {
-                            try {
-                                val u = if (act.url.startsWith("http")) act.url else "https://${act.url}"
-                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                history.add("Adım $step: open_url($u)")
-                                Thread.sleep(800L)
-                            } catch (_: Exception) {
-                                history.add("Adım $step: open_url hata")
+                        "ask_user" -> {
+                            val q = act.question.ifBlank { act.speak.ifBlank { "Devam etmek için bilgi verir misin?" } }
+                            val answer = requestUserInput(q)
+                            if (answer == null) {
+                                setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                                break
                             }
-                        }
-                        "tap" -> {
-                            performTap(act.x, act.y)
-                            history.add("Adım $step: tap(${act.x},${act.y})")
-                            Thread.sleep(380L)
-                        }
-                        "long_press" -> {
-                            performTap(act.x, act.y, 600L)
-                            history.add("Adım $step: long_press(${act.x},${act.y})")
-                            Thread.sleep(450L)
-                        }
-                        "tap_and_type" -> {
-                            performTap(act.x, act.y)
-                            Thread.sleep(260L)
-                            performType(act.text, act.submit)
-                            history.add("Adım $step: tap_and_type(${act.x},${act.y},'${act.text.take(20)}',submit=${act.submit})")
-                            Thread.sleep(450L)
-                        }
-                        "type" -> {
-                            performType(act.text, act.submit)
-                            history.add("Adım $step: type('${act.text.take(25)}',submit=${act.submit})")
-                            Thread.sleep(350L)
-                        }
-                        "press_enter" -> {
-                            pressEnterOnFocused()
-                            history.add("Adım $step: press_enter")
-                            Thread.sleep(400L)
-                        }
-                        "swipe" -> {
-                            performSwipe(act.direction)
-                            history.add("Adım $step: swipe(${act.direction})")
-                            Thread.sleep(420L)
-                        }
-                        "back" -> {
-                            performGlobalAction(GLOBAL_ACTION_BACK)
-                            history.add("Adım $step: back")
-                            Thread.sleep(380L)
-                        }
-                        "home" -> {
-                            performGlobalAction(GLOBAL_ACTION_HOME)
-                            history.add("Adım $step: home")
-                            Thread.sleep(500L)
-                        }
-                        "recents" -> {
-                            performGlobalAction(GLOBAL_ACTION_RECENTS)
-                            history.add("Adım $step: recents")
-                            Thread.sleep(450L)
-                        }
-                        "notifications" -> {
-                            performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
-                            history.add("Adım $step: notifications")
-                            Thread.sleep(400L)
-                        }
-                        "wait" -> {
-                            Thread.sleep(750L)
-                            history.add("Adım $step: wait")
+                            history.add("Adım $step: ask_user('$q') -> kullanıcı yanıtı: '$answer'")
+                            continue
                         }
                         else -> {
                             val msg = act.speak.ifBlank { "Tamamlandı." }
@@ -2150,6 +3203,8 @@ class OzayAccessibilityService : AccessibilityService() {
                             break
                         }
                     }
+
+                    waitForScreenToSettle(actionStartMs, minSettleMs, maxWaitMs)
                 }
             } catch (e: QuotaExceededException) {
                 val warn = e.message ?: "Gemini API kotası doldu (429). Biraz bekleyip tekrar dene."
@@ -2165,3 +3220,4 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 }
+

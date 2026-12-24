@@ -475,15 +475,15 @@ class MainActivity : AppCompatActivity() {
 
         val alwaysVision = GeminiAgentClient.isAlwaysVision(this)
         if (alwaysVision) {
-            badgeVision.text = "👁 Tam Görsel"
+            badgeVision.text = "👁 Canlı SoM"
             badgeVision.background = makeBox("#2638BDF8", "#6638BDF8", 999)
             badgeVision.setTextColor(Color.parseColor("#8AD8FF"))
-            tvVisionSub.text = "Açık = Her adımda ekran görüntüsü gönderir (daha yavaş)"
+            tvVisionSub.text = "Her adımda 720p SoM ekran + UI ağacı birlikte analiz edilir"
         } else {
-            badgeVision.text = "⚡ Turbo"
-            badgeVision.background = makeBox("#2610B981", "#6610B981", 999)
-            badgeVision.setTextColor(Color.parseColor("#34D399"))
-            tvVisionSub.text = "Kapalı = ⚡ Turbo Hibrit (3x hızlı, gerekince görsel alır)"
+            badgeVision.text = "👁 Canlı SoM"
+            badgeVision.background = makeBox("#2638BDF8", "#6638BDF8", 999)
+            badgeVision.setTextColor(Color.parseColor("#8AD8FF"))
+            tvVisionSub.text = "Her adımda 720p SoM ekran + UI ağacı birlikte analiz edilir"
         }
 
         val ttsOn = GeminiAgentClient.isTtsEnabled(this)

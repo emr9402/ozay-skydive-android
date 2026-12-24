@@ -296,6 +296,170 @@ class SkydiveLogicTest {
         val noApkJson = """{"tag_name":"v3.99","draft":false,"prerelease":false,"assets":[{"name":"notes.txt","browser_download_url":"https://example.com/n.txt","size":100}]}"""
         assertEquals(null, UpdateChecker.parseLatestReleaseJson(noApkJson))
     }
+
+    @Test
+    fun normalizedCoordsRoundtripAndClamping() {
+        assertEquals(540, NormalizedCoords.toPixelX(500, 1080))
+        assertEquals(1968, NormalizedCoords.toPixelY(820, 2400))
+        assertEquals(1, NormalizedCoords.toPixelX(-20, 1080))
+        assertEquals(1079, NormalizedCoords.toPixelX(1200, 1080))
+        assertEquals(500, NormalizedCoords.toNormX(540, 1080))
+        assertEquals(820, NormalizedCoords.toNormY(1968, 2400))
+        assertEquals(0, NormalizedCoords.toNormX(-10, 1080))
+        assertEquals(1000, NormalizedCoords.toNormY(3000, 2400))
+    }
+
+    @Test
+    fun screenFrameAnalyzerDetectsSecureBlackAndHashesGrid() {
+        val blackFrame = IntArray(256) { 0xFF000000.toInt() }
+        assertTrue(ScreenFrameAnalyzer.isLikelySecureBlackFrame(blackFrame))
+
+        val darkNoiseFrame = IntArray(256) { 0xFF040506.toInt() }
+        assertTrue(ScreenFrameAnalyzer.isLikelySecureBlackFrame(darkNoiseFrame))
+
+        val normalFrame = IntArray(256) { i ->
+            val v = (i * 1) and 0xFF
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        assertFalse(ScreenFrameAnalyzer.isLikelySecureBlackFrame(normalFrame))
+        assertFalse(ScreenFrameAnalyzer.isLikelySecureBlackFrame(IntArray(0)))
+
+        val g1 = IntArray(16) { it * 16 }
+        val g2 = IntArray(16) { (it * 16 + 3).coerceAtMost(255) }
+        val g3 = IntArray(16) { 255 - it * 16 }
+        assertEquals(ScreenFrameAnalyzer.computeVisualGridHash(g1), ScreenFrameAnalyzer.computeVisualGridHash(g2))
+        assertFalse(ScreenFrameAnalyzer.computeVisualGridHash(g1) == ScreenFrameAnalyzer.computeVisualGridHash(g3))
+    }
+
+    @Test
+    fun loopGuardTracksWarningsAndBlocksRepeatedActions() {
+        val guard = LoopGuard()
+        assertEquals(0, guard.observeScreen("sigA"))
+        assertEquals(null, guard.buildStuckWarning("tap_id(1)"))
+        guard.recordAction("tap_id:1")
+
+        assertEquals(1, guard.observeScreen("sigA"))
+        assertEquals(null, guard.buildStuckWarning("tap_id(1)"))
+        assertFalse(guard.shouldBlockRepeatedAction("tap_id:1"))
+        guard.recordAction("tap_id:1")
+
+        assertEquals(2, guard.observeScreen("sigA"))
+        assertTrue(guard.buildStuckWarning("tap_id(1)") != null)
+        assertTrue(guard.shouldBlockRepeatedAction("tap_id:1"))
+        assertFalse(guard.shouldBlockRepeatedAction("swipe:up"))
+
+        // Changing screen resets guard
+        assertEquals(0, guard.observeScreen("sigB"))
+        assertEquals(null, guard.buildStuckWarning("swipe:up"))
+        assertFalse(guard.shouldBlockRepeatedAction("tap_id:1"))
+    }
+
+    @Test
+    fun sensitiveActionGuardPreventsUnsafeTapsWithoutFalsePositives() {
+        assertTrue(SensitiveActionGuard.getSensitiveReason("Satın al", "", "com.shop.app", false) != null)
+        assertTrue(SensitiveActionGuard.getSensitiveReason("Öde", "", "com.bank.app", false) != null)
+        assertTrue(SensitiveActionGuard.getSensitiveReason("Sil", "", "com.app.notes", false) != null)
+        assertTrue(SensitiveActionGuard.getSensitiveReason("Kalıcı sil", "", "com.app.files", false) != null)
+        assertTrue(SensitiveActionGuard.getSensitiveReason("Gönder", "com.whatsapp:id/send", "com.whatsapp", false) != null)
+        assertTrue(SensitiveActionGuard.getSensitiveReason("Normal buton", "", "com.example", true) != null)
+        assertTrue(SensitiveActionGuard.getSensitiveReason("", "com.google.android.dialer:id/dialpad_floating_action_button", "com.google.android.dialer", false) != null)
+
+        // Must NOT false-trigger on safe words / substrings
+        assertEquals(null, SensitiveActionGuard.getSensitiveReason("Profil", "", "com.social.app", false))
+        assertEquals(null, SensitiveActionGuard.getSensitiveReason("Ayarlar", "", "com.android.settings", false))
+        assertEquals(null, SensitiveActionGuard.getSensitiveReason("Teslimat", "", "com.shop.app", false))
+        assertEquals(null, SensitiveActionGuard.getSensitiveReason("Ara", "search_bar", "com.android.settings", false))
+        assertEquals(null, SensitiveActionGuard.getSensitiveReason("Silah", "", "com.game.app", false))
+    }
+
+    @Test
+    fun agentActionParserCoversCompletePhoneActionSuite() {
+        val tapId = AgentActionParser.parse("""```json
+{"action":"tap_id","id":12,"speak":"Tıklanıyor"}
+```""")
+        assertEquals("tap_id", tapId.action)
+        assertEquals(12, tapId.id)
+
+        val tapLegacy = AgentActionParser.parse("""{"action":"tap","x":540,"y":820}""")
+        assertEquals("tap_xy", tapLegacy.action)
+        assertEquals(540, tapLegacy.x)
+        assertEquals(820, tapLegacy.y)
+
+        val longId = AgentActionParser.parse("""{"action":"long_press_id","id":7}""")
+        assertEquals("long_press_id", longId.action)
+        assertEquals(7, longId.id)
+
+        val dbl = AgentActionParser.parse("""{"action":"double_tap_xy","x":250,"y":600}""")
+        assertEquals("double_tap_xy", dbl.action)
+
+        val swipeCustom = AgentActionParser.parse("""{"action":"swipe","x1":500,"y1":800,"x2":500,"y2":200}""")
+        assertEquals("swipe", swipeCustom.action)
+        assertEquals(800, swipeCustom.y1)
+        assertEquals(200, swipeCustom.y2)
+
+        val vol = AgentActionParser.parse("""{"action":"set_volume","stream":"media","mode":"set","level":65}""")
+        assertEquals("set_volume", vol.action)
+        assertEquals("media", vol.stream)
+        assertEquals(65, vol.level)
+
+        val torch = AgentActionParser.parse("""{"action":"toggle_flashlight","state":"on"}""")
+        assertEquals("toggle_flashlight", torch.action)
+        assertEquals("on", torch.state)
+
+        val media = AgentActionParser.parse("""{"action":"media_control","command":"next"}""")
+        assertEquals("media_control", media.action)
+        assertEquals("next", media.command)
+
+        val settings = AgentActionParser.parse("""{"action":"open_settings","setting":"internet_panel"}""")
+        assertEquals("open_settings", settings.action)
+        assertEquals("internet_panel", settings.setting)
+
+        val alarm = AgentActionParser.parse("""{"action":"set_alarm","hour":7,"minute":30,"label":"Uyan"}""")
+        assertEquals("set_alarm", alarm.action)
+        assertEquals(7, alarm.hour)
+        assertEquals(30, alarm.minute)
+        assertEquals("Uyan", alarm.label)
+
+        val timer = AgentActionParser.parse("""{"action":"set_timer","minutes":5,"label":"Çay"}""")
+        assertEquals("set_timer", timer.action)
+        assertEquals(300, timer.seconds)
+        assertEquals("Çay", timer.label)
+
+        val sms = AgentActionParser.parse("""{"action":"sms_send","contact":"Ornek","message":"Selam","auto_send":true}""")
+        assertEquals("sms_send", sms.action)
+        assertEquals("Ornek", sms.contact)
+        assertEquals("Selam", sms.text)
+        assertTrue(sms.autoSend)
+
+        val ask = AgentActionParser.parse("""{"action":"ask_user","question":"Hangi saate kurayım?"}""")
+        assertEquals("ask_user", ask.action)
+        assertEquals("Hangi saate kurayım?", ask.question)
+
+        assertEquals("quick_settings", AgentActionParser.parse("""{"action":"quick_settings"}""").action)
+        assertEquals("lock_screen", AgentActionParser.parse("""{"action":"lock_screen"}""").action)
+        assertEquals("save_screenshot", AgentActionParser.parse("""{"action":"save_screenshot"}""").action)
+        assertEquals("clear_text", AgentActionParser.parse("""{"action":"clear_text","id":3}""").action)
+        assertEquals("type_text", AgentActionParser.parse("""{"action":"type","text":"merhaba"}""").action)
+    }
+
+    @Test
+    fun somFormatterAndHashGeneration() {
+        val nodes = listOf(
+            SomNode(1, 0, 0, 100, 50, 50, 25, 46, 10, "Ayarlar", "btn_settings", clickable = true, editable = false, scrollable = false, checkable = false, checked = false),
+            SomNode(2, 10, 100, 500, 180, 255, 140, 236, 58, "Ara", "search_input", clickable = true, editable = true, scrollable = false, checkable = false, checked = false)
+        )
+        val formatted = SomFormatter.formatForPrompt(nodes, listOf("Hoş geldiniz"))
+        assertTrue(formatted.contains("[1] (46,10|click,id=btn_settings) Ayarlar"))
+        assertTrue(formatted.contains("[2] (236,58|edit,click,id=search_input) Ara"))
+        assertTrue(formatted.contains("Metinler: Hoş geldiniz"))
+
+        val h1 = SomFormatter.computeUiHash("com.test", nodes, listOf("Hoş geldiniz"))
+        val h2 = SomFormatter.computeUiHash("com.test", nodes, listOf("Hoş geldiniz"))
+        val h3 = SomFormatter.computeUiHash("com.other", nodes, listOf("Hoş geldiniz"))
+        assertEquals(h1, h2)
+        assertFalse(h1 == h3)
+    }
 }
+
 
 

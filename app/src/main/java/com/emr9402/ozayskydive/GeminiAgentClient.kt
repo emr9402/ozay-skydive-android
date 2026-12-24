@@ -11,23 +11,6 @@ import java.net.URL
 
 class QuotaExceededException(message: String) : RuntimeException(message)
 
-data class AgentAction(
-    val action: String,
-    val x: Int = 540,
-    val y: Int = 960,
-    val text: String = "",
-    val app: String = "",
-    val contact: String = "",
-    val query: String = "",
-    val url: String = "",
-    val direction: String = "up",
-    val submit: Boolean = false,
-    val play: Boolean = false,
-    val autoSend: Boolean = true,
-    val needVision: Boolean = false,
-    val speak: String = ""
-)
-
 object GeminiAgentClient {
     private const val PREF = "ozay_skydive_prefs"
     private const val PREF_TTS_DEFAULT_OFF_V1 = "tts_default_off_v1"
@@ -35,21 +18,43 @@ object GeminiAgentClient {
     private val LEGACY_MODEL_REGEX = Regex("^(models/)?gemini-(1\\.5|2\\.0|2\\.5)\\b", RegexOption.IGNORE_CASE)
 
     private const val SYSTEM_PROMPT =
-        "Sen Özay Skydive v3.0 Tam Erişimli Android Süper Ajanısın. Kullanıcının telefonundaki tüm uygulamalara, rehberine, YouTube/YT Music/Spotify/WhatsApp/Instagram/TikTok/Haritalar/Chrome/Play Store aramalarına tam hakimsin. " +
-        "SADECE geçerli bir JSON nesnesi döndür. Şema: " +
-        "{\"action\":\"whatsapp_send\"|\"call_contact\"|\"search_in_app\"|\"scroll_and_find\"|\"open_app\"|\"open_url\"|\"tap\"|\"tap_and_type\"|\"type\"|\"long_press\"|\"swipe\"|\"press_enter\"|\"back\"|\"home\"|\"recents\"|\"notifications\"|\"wait\"|\"need_vision\"|\"done\"," +
-        "\"x\":540,\"y\":960,\"text\":\"\",\"app\":\"\",\"contact\":\"\",\"query\":\"\",\"url\":\"\",\"direction\":\"up\"|\"down\"|\"left\"|\"right\",\"submit\":false,\"play\":false,\"auto_send\":true,\"speak\":\"Kısa Türkçe bilgi\"}. " +
-        "KRİTİK GÜVENLİK VE SÜPER KISAYOLLAR (bunları HER ZAMAN manuel tıklamaya tercih et!): " +
-        "1) WhatsApp mesajı veya sohbeti: action='whatsapp_send', contact='kişi veya grup adı', text='mesaj (yoksa boş)', auto_send=true. Sistem kişiyi güvenli Türkçe eşleştirme ile bulur ve göndermeden önce kullanıcıya ZORUNLU onay çubuğu gösterir. " +
-        "2) Telefon araması: action='call_contact', contact='kişi adı veya numara'. Sistem aramadan önce kullanıcıya ZORUNLU onay çubuğu gösterir. " +
-        "3) ASLA WhatsApp'taki gönder butonuna veya arama ekranındaki ara butonuna manuel tap ile basıp kullanıcı onayını atlama! Her zaman whatsapp_send veya call_contact kullan. " +
-        "4) YouTube, YT Music, Spotify, Instagram, TikTok, Haritalar, Chrome, Play Store araması veya kanal/şarkı/video/yer açma: action='search_in_app', app='youtube'|'ytmusic'|'spotify'|'instagram'|'tiktok'|'maps'|'chrome'|'playstore', query='aranacak kanal/şarkı/video/yer', play=true/false. Örn. YouTube kanal veya video araması için DOĞRUDAN search_in_app(app='youtube', query='aranan kanal') kullan! " +
-        "5) Bir uygulama açmak için: action='open_app', app='uygulama adı'. " +
-        "6) Ekranda görünmeyen bir sohbeti, kanalı veya butonu kaydırarak bulup tıklamak için: action='scroll_and_find', text='aranan metin', direction='up'. " +
-        "7) Arama/mesaj kutusuna tıklayıp yazmak için TEK adımda action='tap_and_type', x, y, text, submit=true kullan. " +
-        "8) Koordinatlar piksel cinsindendir; UI listesindeki tam [x,y] merkezlerini kullan. Öğeler yetersizse action='need_vision' iste. " +
-        "9) Kullanıcı konuşurken kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim, değil) önceki kısmı yok say ve SADECE son düzeltilmiş komutu uygula. " +
-        "10) Banka, şifre, ödeme veya kalıcı silme ekranında işlem yapma, action='done' döndür. Görev bitince hemen action='done' ve kısa speak yaz."
+        "Sen Özay Skydive Android Görsel Ajanısın (Observe -> Act -> Re-Observe döngüsü). " +
+        "Her adımda sana CANLI ekran görüntüsü (Set-of-Mark etiketleriyle) ve güncel UI düğüm listesi verilir. " +
+        "Ekran görüntüsündeki tıklanabilir/yazılabilir öğelerin köşesinde [1], [2], [3]... etiketleri vardır ve aynı ID'ler 'Öğeler' listesinde [id] (x,y|özellik) metin biçimindedir. " +
+        "SADECE tek bir geçerli JSON nesnesi döndür. Şema:\n" +
+        "{\"action\":\"...\",\"id\":-1,\"x\":500,\"y\":500,\"x1\":-1,\"y1\":-1,\"x2\":-1,\"y2\":-1," +
+        "\"text\":\"\",\"app\":\"\",\"contact\":\"\",\"query\":\"\",\"url\":\"\",\"direction\":\"up\"|\"down\"|\"left\"|\"right\"," +
+        "\"submit\":false,\"play\":false,\"auto_send\":true,\"stream\":\"media\"|\"ring\"|\"alarm\"|\"notification\"," +
+        "\"mode\":\"up\"|\"down\"|\"mute\"|\"unmute\"|\"set\",\"level\":-1," +
+        "\"state\":\"on\"|\"off\"|\"toggle\",\"command\":\"play_pause\"|\"next\"|\"previous\"|\"play\"|\"pause\"|\"stop\"," +
+        "\"setting\":\"wifi\"|\"bluetooth\"|\"display\"|\"sound\"|\"battery\"|\"apps\"|\"location\"|\"internet_panel\"|\"volume_panel\"|\"airplane\"|\"nfc\"|\"dnd\"|\"accessibility\"," +
+        "\"hour\":-1,\"minute\":0,\"seconds\":-1,\"label\":\"\",\"duration_ms\":1000,\"question\":\"\"," +
+        "\"confirm_required\":false,\"confirm_text\":\"\",\"speak\":\"Kısa Türkçe durum\"}\n" +
+        "TAM AKSİYON SETİ:\n" +
+        "• Ekran & Hareket:\n" +
+        "  - tap_id (id) — ÖNCELİKLİ: Etiketli [1..N] düğmeye milimetrik tıklar.\n" +
+        "  - tap_xy (x,y) — Etiketsiz ikon, görsel, WebView, özel buton için 0..1000 normalize koordinatla tıklar.\n" +
+        "  - long_press_id (id) / long_press_xy (x,y) — Uzun basma.\n" +
+        "  - double_tap_xy (x,y) — Çift dokunma (0..1000).\n" +
+        "  - tap_and_type (id veya x,y, text, submit) — Kutuya tıklayıp yazar (submit=true ise Enter/Ara gönderir).\n" +
+        "  - type_text (text, submit) — Odaklı giriş kutusuna yazar.\n" +
+        "  - clear_text (isteğe bağlı id) — Giriş kutusunu temizler.\n" +
+        "  - press_enter — Klavye Enter/Ara tuşuna basar.\n" +
+        "  - swipe (direction='up'|'down'|'left'|'right' veya normalize x1,y1,x2,y2).\n" +
+        "  - scroll_and_find (text, direction) — Ekranda görünmeyen öğeyi kaydırıp bulur ve tıklar.\n" +
+        "  - wait (duration_ms) — Sayfa/animasyon yüklenmesi için bekler.\n" +
+        "• Sistem Navigasyonu: back, home, recents, notifications, quick_settings (Wi-Fi/Bluetooth/Mobil Veri/Uçak/Rahatsız Etme paneli), lock_screen, save_screenshot (galeriye kaydeder).\n" +
+        "• Donanım & Medya: set_volume (stream, mode, level 0..100), toggle_flashlight (state='on'|'off'|'toggle'), media_control (command), open_settings (setting).\n" +
+        "• Uygulama & Günlük İşler: open_app (app), open_url (url), search_in_app (app='youtube'|'ytmusic'|'spotify'|'instagram'|'tiktok'|'maps'|'chrome'|'playstore', query, play), set_alarm (hour 0..23, minute 0..59, label), set_timer (seconds, label), whatsapp_send (contact, text, auto_send), sms_send (contact, text, auto_send), call_contact (contact).\n" +
+        "• Akış: ask_user (question — bilgi eksik veya belirsizse kullanıcıya sor), done (speak — görev tamamlandı).\n" +
+        "KURALLAR & GÜVENLİK:\n" +
+        "1) Etiketi olan öğelerde her zaman tap_id kullan; yalnızca UI ağacında yoksa ekran görüntüsüne bakıp 0..1000 tap_xy kullan.\n" +
+        "2) WhatsApp/SMS/arama için HER ZAMAN whatsapp_send, sms_send veya call_contact kullan (sistem zorunlu onay çubuğu gösterir). Manuel gönder/ara butonuna tıklayarak onayı atlama.\n" +
+        "3) Silme, satın alma, ödeme, para transferi veya hassas onay butonlarına basmadan önce 'confirm_required': true ve açıklayıcı 'confirm_text' ekle.\n" +
+        "4) Önceki adımlarda 'ekran değişmedi' uyarısı varsa AYNI aksiyonu tekrarlama; kaydır, geri git veya farklı ID/koordinat dene.\n" +
+        "5) Hedef ekranda yoksa kaydırarak (swipe/scroll_and_find) aramaya devam et (en fazla 18 adım).\n" +
+        "6) Kullanıcı kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim, değil) sadece son düzeltilmiş komutu uygula.\n" +
+        "7) Kısa ve net Türkçe 'speak' yaz (ör. 'Ayarlar açılıyor...'). Görev tamamlanır tamamlanmaz 'done' döndür."
 
     fun sanitizeModel(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
@@ -111,7 +116,7 @@ object GeminiAgentClient {
     }
 
     fun isAlwaysVision(ctx: Context): Boolean =
-        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("always_vision", false)
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("always_vision", true)
 
     fun setAlwaysVision(ctx: Context, enabled: Boolean) {
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
@@ -141,23 +146,34 @@ object GeminiAgentClient {
     fun requestNextAction(
         ctx: Context,
         goal: String,
+        step: Int,
+        maxSteps: Int,
         screenInfo: String,
         uiSummary: String,
         history: List<String>,
-        screenshotBase64: String?
+        screenshotBase64: String?,
+        loopWarning: String? = null,
+        secureScreenWarning: String? = null
     ): AgentAction {
         val key = getApiKey(ctx)
         require(key.isNotEmpty()) { "API anahtarı bulunamadı. Özay sohbetine giriş yap." }
         val model = getModel(ctx)
         val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
 
-        val histText = if (history.isEmpty()) "Yok" else history.takeLast(6).joinToString(" -> ")
+        val histText = if (history.isEmpty()) "Yok" else history.takeLast(10).joinToString(" | ")
         val prompt = buildString {
             append("Komut: ").append(goal)
-            append(" | Ekran: ").append(screenInfo)
-            append(" | Önceki adımlar: ").append(histText)
-            append(" | Öğeler: ").append(uiSummary)
-            append(" | Bir sonraki adımı JSON olarak ver.")
+            append("\nAdım: ").append(step).append("/").append(maxSteps)
+            append("\nEkran: ").append(screenInfo)
+            if (!secureScreenWarning.isNullOrBlank()) {
+                append("\nGüvenli Ekran Uyarısı: ").append(secureScreenWarning)
+            }
+            if (!loopWarning.isNullOrBlank()) {
+                append("\n").append(loopWarning)
+            }
+            append("\nÖnceki adımlar: ").append(histText)
+            append("\nÖğeler:\n").append(uiSummary)
+            append("\nBir sonraki adımı JSON nesnesi olarak ver.")
         }
 
         val parts = JSONArray().apply {
@@ -181,7 +197,7 @@ object GeminiAgentClient {
                 "generationConfig",
                 JSONObject()
                     .put("temperature", 0.15)
-                    .put("maxOutputTokens", 350)
+                    .put("maxOutputTokens", 450)
                     .put("responseMimeType", "application/json")
             )
 
@@ -190,7 +206,7 @@ object GeminiAgentClient {
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Connection", "Keep-Alive")
             connectTimeout = 8000
-            readTimeout = 20000
+            readTimeout = 25000
             doOutput = true
         }
 
@@ -222,35 +238,6 @@ object GeminiAgentClient {
             ?.optJSONObject("content")?.optJSONArray("parts")
             ?.optJSONObject(0)?.optString("text", "").orEmpty()
 
-        val cleaned = raw.trim()
-            .removePrefix("```json")
-            .removePrefix("```")
-            .removeSuffix("```")
-            .trim()
-
-        val start = cleaned.indexOf('{')
-        val end = cleaned.lastIndexOf('}')
-        if (start < 0 || end <= start) {
-            return AgentAction(action = "done", speak = cleaned.take(80).ifBlank { "İşlem tamamlandı." })
-        }
-
-        val obj = JSONObject(cleaned.substring(start, end + 1))
-        val actName = obj.optString("action", "done").lowercase().trim()
-        return AgentAction(
-            action = actName,
-            x = obj.optInt("x", 540),
-            y = obj.optInt("y", 960),
-            text = obj.optString("text", ""),
-            app = obj.optString("app", ""),
-            contact = obj.optString("contact", ""),
-            query = obj.optString("query", ""),
-            url = obj.optString("url", ""),
-            direction = obj.optString("direction", "up"),
-            submit = obj.optBoolean("submit", false),
-            play = obj.optBoolean("play", false),
-            autoSend = obj.optBoolean("auto_send", true),
-            needVision = actName == "need_vision" || obj.optBoolean("need_vision", false),
-            speak = obj.optString("speak", "")
-        )
+        return AgentActionParser.parse(raw)
     }
 }
