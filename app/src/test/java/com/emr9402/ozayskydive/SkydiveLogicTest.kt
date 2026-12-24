@@ -1,9 +1,14 @@
 package com.emr9402.ozayskydive
 
+import org.json.JSONException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.File
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 class SkydiveLogicTest {
 
@@ -459,7 +464,235 @@ class SkydiveLogicTest {
         assertEquals(h1, h2)
         assertFalse(h1 == h3)
     }
+
+    @Test
+    fun plannerSchemaWithNestedParamsAndNullSafety() {
+        val raw = """
+            İşte sonraki adım {örnek not}:
+            ```json
+            {
+              "plan": ["Uygulamayı aç", "Ekran görüntüsü al", "WhatsApp ile paylaş"],
+              "thought": "Hedef ekran açık, görüntü almalıyım {hazır}.",
+              "step_label": "Ekran görüntüsü kaydediliyor",
+              "action": "capture_shot",
+              "params": {
+                "save_to_gallery": true,
+                "caption": null,
+                "contact_name": null
+              }
+            }
+            ```
+            Ekstra metin } burada bitiyor.
+        """.trimIndent()
+        val shot = AgentActionParser.parseStrict(raw)
+        assertEquals("capture_shot", shot.action)
+        assertTrue(shot.saveToGallery)
+        assertEquals("", shot.caption)
+        assertEquals("", shot.contact)
+        assertEquals(3, shot.plan.size)
+        assertEquals("Ekran görüntüsü kaydediliyor", shot.stepLabel)
+        assertEquals("Ekran görüntüsü kaydediliyor", shot.speak)
+        assertTrue(shot.thought.contains("{hazır}"))
+
+        val share = AgentActionParser.parseStrict(
+            """{"plan":["Paylaş"],"thought":"Gönderim açılıyor","step_label":"Paylaşılıyor","action":"share_last_shot","params":{"app":"whatsapp","contact_name":"KisiAlfa","caption":"Bak bunu"}}"""
+        )
+        assertEquals("share_last_shot", share.action)
+        assertEquals("whatsapp", share.app)
+        assertEquals("KisiAlfa", share.contact)
+        assertEquals("Bak bunu", share.caption)
+
+        val alias = AgentActionParser.parseStrict("""{"action":"take_screenshot","params":{}}""")
+        assertEquals("capture_shot", alias.action)
+
+        // Strict parsing must throw JSONException on malformed or missing action
+        try {
+            AgentActionParser.parseStrict("sadece düz metin, json yok")
+            fail("Expected JSONException for non-JSON output")
+        } catch (_: JSONException) {
+            // expected
+        }
+        try {
+            AgentActionParser.parseStrict("""{"plan":["a"],"thought":"no action"}""")
+            fail("Expected JSONException for missing action")
+        } catch (_: JSONException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun loopGuardBlocksConsecutiveScreenshotOnSameScreen() {
+        val guard = LoopGuard()
+        guard.observeScreen("pkg|ui1|img1")
+        assertFalse(guard.shouldBlockConsecutiveCapture("capture_shot"))
+        guard.recordExecutedAction("capture_shot")
+
+        // Same screen -> consecutive capture_shot and save_screenshot must be blocked
+        guard.observeScreen("pkg|ui1|img1")
+        assertTrue(guard.shouldBlockConsecutiveCapture("capture_shot"))
+        assertTrue(guard.shouldBlockConsecutiveCapture("save_screenshot"))
+        assertFalse(guard.shouldBlockConsecutiveCapture("share_last_shot"))
+
+        // Executing share_last_shot resets consecutive capture block
+        guard.recordExecutedAction("share_last_shot")
+        assertFalse(guard.shouldBlockConsecutiveCapture("capture_shot"))
+
+        // Screen change also allows capture again
+        guard.recordExecutedAction("capture_shot")
+        assertTrue(guard.shouldBlockConsecutiveCapture("capture_shot"))
+        guard.observeScreen("pkg|ui2|img2")
+        assertFalse(guard.shouldBlockConsecutiveCapture("capture_shot"))
+    }
+
+    @Test
+    fun localShortcutGuardBlocksLongAndMultiStepCommands() {
+        assertTrue(LocalShortcutGuard.canUseOpenAppShortcut("WhatsApp aç", TurkishText.foldTrWords("WhatsApp aç")))
+        assertTrue(LocalShortcutGuard.canUseOpenAppShortcut("Instagram'ı aç", TurkishText.foldTrWords("Instagram'ı aç")))
+        assertTrue(LocalShortcutGuard.canUseOpenAppShortcut("YouTube Music aç", TurkishText.foldTrWords("YouTube Music aç")))
+        assertTrue(LocalShortcutGuard.isShortSingleCommand("ekran görüntüsü al", TurkishText.foldTrWords("ekran görüntüsü al")))
+
+        val blockedMulti = listOf(
+            "Instagram'a girip ekran görüntüsü çekip KisiAlfa'ya gönder",
+            "WhatsApp aç sonra KisiAlfa'ya mesaj at",
+            "WhatsApp aç ve ara",
+            "YouTube aç ardından video bul",
+            "Ayarlar aç, wifi kapat",
+            "ekran görüntüsü al ve KisiAlfa'ya at",
+            "Galeri aç fotoğrafı paylaş"
+        )
+        for (cmd in blockedMulti) {
+            val folded = TurkishText.foldTrWords(cmd)
+            assertFalse("Expected blocked shortcut for '$cmd'", LocalShortcutGuard.canUseOpenAppShortcut(cmd, folded))
+        }
+        assertFalse(
+            LocalShortcutGuard.isShortSingleCommand(
+                "ekran görüntüsü al ve KisiAlfa'ya at",
+                TurkishText.foldTrWords("ekran görüntüsü al ve KisiAlfa'ya at")
+            )
+        )
+    }
+
+    @Test
+    fun retryExecutorRetries429TimeoutAndJsonParse() {
+        // HTTP 429: 2 retries then success
+        var calls429 = 0
+        var sleeps429 = 0L
+        val statuses429 = mutableListOf<String>()
+        val res429 = AgentRetryExecutor.execute(
+            maxTransientRetries = 2,
+            maxJsonRetries = 1,
+            retryDelayMs = 2000L,
+            sleepFn = { sleeps429 += it },
+            onRetryStatus = { statuses429.add(it) },
+            callModel = {
+                calls429++
+                if (calls429 <= 2) throw HttpRetryableException(429, "rate limit")
+                """{"action":"done","params":{"speak":"Tamam"}}"""
+            }
+        )
+        assertEquals("done", res429.action)
+        assertEquals(3, calls429)
+        assertEquals(4000L, sleeps429)
+        assertEquals(2, statuses429.size)
+
+        // SocketTimeoutException: 2 retries then friendly exception
+        var callsTimeout = 0
+        try {
+            AgentRetryExecutor.execute(
+                maxTransientRetries = 2,
+                maxJsonRetries = 1,
+                retryDelayMs = 2000L,
+                sleepFn = {},
+                callModel = {
+                    callsTimeout++
+                    throw SocketTimeoutException("timeout")
+                }
+            )
+            fail("Expected AgentFriendlyException after timeout retries")
+        } catch (e: AgentFriendlyException) {
+            assertEquals(3, callsTimeout)
+            assertTrue(e.message!!.contains("zaman aşımı", ignoreCase = true))
+        }
+
+        // JSONException: 1 retry with strict JSON hint then success
+        var jsonCalls = 0
+        var sawHint = false
+        val resJson = AgentRetryExecutor.execute(
+            maxTransientRetries = 2,
+            maxJsonRetries = 1,
+            retryDelayMs = 2000L,
+            sleepFn = {},
+            callModel = { hint ->
+                jsonCalls++
+                if (hint != null) sawHint = true
+                if (jsonCalls == 1) "bozuk yanıt" else """{"action":"back","params":{}}"""
+            }
+        )
+        assertEquals("back", resJson.action)
+        assertEquals(2, jsonCalls)
+        assertTrue(sawHint)
+
+        // Abort cancels immediately during retry wait
+        var abortFlag = false
+        var callsAbort = 0
+        try {
+            AgentRetryExecutor.execute(
+                maxTransientRetries = 2,
+                maxJsonRetries = 1,
+                retryDelayMs = 2000L,
+                sleepFn = { abortFlag = true },
+                shouldAbort = { abortFlag },
+                callModel = {
+                    callsAbort++
+                    throw HttpRetryableException(429, "busy")
+                }
+            )
+            fail("Expected AgentAbortedException")
+        } catch (_: AgentAbortedException) {
+            assertEquals(1, callsAbort)
+        }
+    }
+
+    @Test
+    fun agentErrorFormatterProducesCleanTurkishMessages() {
+        assertTrue(AgentErrorFormatter.toTurkishMessage(SocketTimeoutException("read timed out")).contains("zaman aşımı", ignoreCase = true))
+        assertTrue(AgentErrorFormatter.toTurkishMessage(UnknownHostException("no host")).contains("İnternet", ignoreCase = true))
+        assertTrue(AgentErrorFormatter.toTurkishMessage(JSONException("bad json")).contains("yanıt", ignoreCase = true))
+        assertTrue(AgentErrorFormatter.toTurkishMessage(SecurityException("denied")).contains("izin", ignoreCase = true))
+        assertTrue(AgentErrorFormatter.toTurkishMessage(QuotaExceededException("Kota doldu")).contains("Kota"))
+        val generic = AgentErrorFormatter.toTurkishMessage(NullPointerException("internal detail"))
+        assertFalse(generic.contains("NullPointerException"))
+        assertFalse(generic.contains("internal detail"))
+    }
+
+    @Test
+    fun agentStateTracksSavedScreenshotPath() {
+        AgentState.clearScreenshot()
+        assertFalse(AgentState.hasSavedScreenshot())
+
+        val tmp = File.createTempFile("skydive_test_", ".jpg")
+        try {
+            tmp.writeBytes(byteArrayOf(1, 2, 3, 4))
+            AgentState.recordScreenshot(tmp.absolutePath, "com.instagram.android", 12345L)
+            assertTrue(AgentState.hasSavedScreenshot())
+            assertEquals("com.instagram.android", AgentState.lastScreenshotPackage)
+            assertEquals(12345L, AgentState.lastScreenshotAtMs)
+        } finally {
+            tmp.delete()
+            AgentState.clearScreenshot()
+        }
+        assertFalse(AgentState.hasSavedScreenshot())
+    }
+
+    @Test
+    fun sensitiveActionGuardCatchesMediaSendButtons() {
+        assertTrue(SensitiveActionGuard.getSensitiveReason("", "com.whatsapp:id/send_media_button", "com.whatsapp", false) != null)
+        assertTrue(SensitiveActionGuard.getSensitiveReason("", "com.whatsapp:id/fab_send", "com.whatsapp", false) != null)
+        assertTrue(SensitiveActionGuard.getSensitiveReason("Resmi gönder", "", "com.whatsapp", false) != null)
+        assertTrue(SensitiveActionGuard.getSensitiveReason("Fotoğrafı gönder", "", "com.whatsapp", false) != null)
+    }
 }
+
 
 
 

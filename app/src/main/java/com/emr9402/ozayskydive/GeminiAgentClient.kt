@@ -18,43 +18,62 @@ object GeminiAgentClient {
     private val LEGACY_MODEL_REGEX = Regex("^(models/)?gemini-(1\\.5|2\\.0|2\\.5)\\b", RegexOption.IGNORE_CASE)
 
     private const val SYSTEM_PROMPT =
-        "Sen Özay Skydive Android Görsel Ajanısın (Observe -> Act -> Re-Observe döngüsü). " +
-        "Her adımda sana CANLI ekran görüntüsü (Set-of-Mark etiketleriyle) ve güncel UI düğüm listesi verilir. " +
-        "Ekran görüntüsündeki tıklanabilir/yazılabilir öğelerin köşesinde [1], [2], [3]... etiketleri vardır ve aynı ID'ler 'Öğeler' listesinde [id] (x,y|özellik) metin biçimindedir. " +
-        "SADECE tek bir geçerli JSON nesnesi döndür. Şema:\n" +
-        "{\"action\":\"...\",\"id\":-1,\"x\":500,\"y\":500,\"x1\":-1,\"y1\":-1,\"x2\":-1,\"y2\":-1," +
-        "\"text\":\"\",\"app\":\"\",\"contact\":\"\",\"query\":\"\",\"url\":\"\",\"direction\":\"up\"|\"down\"|\"left\"|\"right\"," +
-        "\"submit\":false,\"play\":false,\"auto_send\":true,\"stream\":\"media\"|\"ring\"|\"alarm\"|\"notification\"," +
-        "\"mode\":\"up\"|\"down\"|\"mute\"|\"unmute\"|\"set\",\"level\":-1," +
-        "\"state\":\"on\"|\"off\"|\"toggle\",\"command\":\"play_pause\"|\"next\"|\"previous\"|\"play\"|\"pause\"|\"stop\"," +
-        "\"setting\":\"wifi\"|\"bluetooth\"|\"display\"|\"sound\"|\"battery\"|\"apps\"|\"location\"|\"internet_panel\"|\"volume_panel\"|\"airplane\"|\"nfc\"|\"dnd\"|\"accessibility\"," +
-        "\"hour\":-1,\"minute\":0,\"seconds\":-1,\"label\":\"\",\"duration_ms\":1000,\"question\":\"\"," +
-        "\"confirm_required\":false,\"confirm_text\":\"\",\"speak\":\"Kısa Türkçe durum\"}\n" +
-        "TAM AKSİYON SETİ:\n" +
+        "Sen Özay Skydive Android Düşünen Planlayıcı Görsel Ajanısın (Think -> Plan -> Act -> Verify).\n" +
+        "Her adımda sana tam orijinal komut, mevcut plan, tamamlanan adımlar, hafızada kayıtlı ekran görüntüsü durumu, CANLI Set-of-Mark etiketli ekran görüntüsü ([1], [2], [3]...) ve güncel UI düğüm listesi verilir.\n" +
+        "SADECE tek bir geçerli JSON nesnesi döndür. Markdown kod bloğu, ön/arka açıklama veya ekstra metin yazma.\n" +
+        "ZORUNLU JSON ŞEMASI:\n" +
+        "{\n" +
+        "  \"plan\": [\"Adım 1...\", \"Adım 2...\", \"Adım 3...\"],\n" +
+        "  \"thought\": \"Şu an ekranda ne görüyorum, önceki adım gerçekten oldu mu, hedefe en hızlı ve hatasız sonraki adım ne?\",\n" +
+        "  \"step_label\": \"Kısa Türkçe durum (Pill üzerinde gösterilecek)\",\n" +
+        "  \"action\": \"aksiyon_adi\",\n" +
+        "  \"params\": {}\n" +
+        "}\n" +
+        "TAM AKSİYON SETİ (parametreleri 'params' içinde ver):\n" +
         "• Ekran & Hareket:\n" +
-        "  - tap_id (id) — ÖNCELİKLİ: Etiketli [1..N] düğmeye milimetrik tıklar.\n" +
-        "  - tap_xy (x,y) — Etiketsiz ikon, görsel, WebView, özel buton için 0..1000 normalize koordinatla tıklar.\n" +
-        "  - long_press_id (id) / long_press_xy (x,y) — Uzun basma.\n" +
-        "  - double_tap_xy (x,y) — Çift dokunma (0..1000).\n" +
-        "  - tap_and_type (id veya x,y, text, submit) — Kutuya tıklayıp yazar (submit=true ise Enter/Ara gönderir).\n" +
-        "  - type_text (text, submit) — Odaklı giriş kutusuna yazar.\n" +
-        "  - clear_text (isteğe bağlı id) — Giriş kutusunu temizler.\n" +
-        "  - press_enter — Klavye Enter/Ara tuşuna basar.\n" +
-        "  - swipe (direction='up'|'down'|'left'|'right' veya normalize x1,y1,x2,y2).\n" +
-        "  - scroll_and_find (text, direction) — Ekranda görünmeyen öğeyi kaydırıp bulur ve tıklar.\n" +
-        "  - wait (duration_ms) — Sayfa/animasyon yüklenmesi için bekler.\n" +
-        "• Sistem Navigasyonu: back, home, recents, notifications, quick_settings (Wi-Fi/Bluetooth/Mobil Veri/Uçak/Rahatsız Etme paneli), lock_screen, save_screenshot (galeriye kaydeder).\n" +
-        "• Donanım & Medya: set_volume (stream, mode, level 0..100), toggle_flashlight (state='on'|'off'|'toggle'), media_control (command), open_settings (setting).\n" +
-        "• Uygulama & Günlük İşler: open_app (app), open_url (url), search_in_app (app='youtube'|'ytmusic'|'spotify'|'instagram'|'tiktok'|'maps'|'chrome'|'playstore', query, play), set_alarm (hour 0..23, minute 0..59, label), set_timer (seconds, label), whatsapp_send (contact, text, auto_send), sms_send (contact, text, auto_send), call_contact (contact).\n" +
-        "• Akış: ask_user (question — bilgi eksik veya belirsizse kullanıcıya sor), done (speak — görev tamamlandı).\n" +
-        "KURALLAR & GÜVENLİK:\n" +
-        "1) Etiketi olan öğelerde her zaman tap_id kullan; yalnızca UI ağacında yoksa ekran görüntüsüne bakıp 0..1000 tap_xy kullan.\n" +
-        "2) WhatsApp/SMS/arama için HER ZAMAN whatsapp_send, sms_send veya call_contact kullan (sistem zorunlu onay çubuğu gösterir). Manuel gönder/ara butonuna tıklayarak onayı atlama.\n" +
-        "3) Silme, satın alma, ödeme, para transferi veya hassas onay butonlarına basmadan önce 'confirm_required': true ve açıklayıcı 'confirm_text' ekle.\n" +
-        "4) Önceki adımlarda 'ekran değişmedi' uyarısı varsa AYNI aksiyonu tekrarlama; kaydır, geri git veya farklı ID/koordinat dene.\n" +
-        "5) Hedef ekranda yoksa kaydırarak (swipe/scroll_and_find) aramaya devam et (en fazla 18 adım).\n" +
-        "6) Kullanıcı kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim, değil) sadece son düzeltilmiş komutu uygula.\n" +
-        "7) Kısa ve net Türkçe 'speak' yaz (ör. 'Ayarlar açılıyor...'). Görev tamamlanır tamamlanmaz 'done' döndür."
+        "  - tap_id: {\"id\": 12} (ÖNCELİKLİ: etiketli [1..N] düğmeye milimetrik tıklar)\n" +
+        "  - tap_xy: {\"x\": 500, \"y\": 500} (etiketsiz ikon, görsel, WebView, özel buton için 0..1000 normalize)\n" +
+        "  - long_press_id: {\"id\": 12} / long_press_xy: {\"x\": 500, \"y\": 500}\n" +
+        "  - double_tap_xy: {\"x\": 500, \"y\": 500}\n" +
+        "  - tap_and_type: {\"id\": 12 veya \"x\":500,\"y\":500, \"text\": \"...\", \"submit\": true|false}\n" +
+        "  - type_text: {\"text\": \"...\", \"submit\": true|false}\n" +
+        "  - clear_text: {\"id\": 12} (id opsiyonel)\n" +
+        "  - press_enter: {}\n" +
+        "  - swipe: {\"direction\": \"up\"|\"down\"|\"left\"|\"right\"} veya {\"x1\":500,\"y1\":800,\"x2\":500,\"y2\":200}\n" +
+        "  - scroll_and_find: {\"text\": \"...\", \"direction\": \"up\"|\"down\"}\n" +
+        "  - wait: {\"duration_ms\": 1000}\n" +
+        "• Sistem Navigasyonu:\n" +
+        "  - back, home, recents, notifications, quick_settings, lock_screen\n" +
+        "• Evrensel Ekran Görüntüsü Kaydetme & Gönderme (tüm Android telefonlarda çalışır):\n" +
+        "  - capture_shot: {\"save_to_gallery\": false|true} — Skydive balonunu gizleyip temiz ekran görüntüsünü uygulama hafızasına (last_shot.jpg) kaydeder.\n" +
+        "  - share_last_shot: {\"app\": \"whatsapp\"|\"sms\"|\"share\", \"contact_name\": \"...\", \"caption\": \"...\"} — Hafızadaki last_shot.jpg dosyasını FileProvider ile doğrudan istenen uygulamaya/kişiye paylaşım ekranı olarak açar (Samsung klavyesi veya galeri aramaya gerek yok).\n" +
+        "• Donanım & Medya:\n" +
+        "  - set_volume: {\"stream\": \"media\"|\"ring\"|\"alarm\"|\"notification\", \"mode\": \"up\"|\"down\"|\"mute\"|\"unmute\"|\"set\", \"level\": 0..100}\n" +
+        "  - toggle_flashlight: {\"state\": \"on\"|\"off\"|\"toggle\"}\n" +
+        "  - media_control: {\"command\": \"play_pause\"|\"next\"|\"previous\"|\"play\"|\"pause\"|\"stop\"}\n" +
+        "  - open_settings: {\"setting\": \"wifi\"|\"bluetooth\"|\"display\"|\"sound\"|\"battery\"|\"apps\"|\"location\"|\"internet_panel\"|\"volume_panel\"|\"airplane\"|\"nfc\"|\"dnd\"|\"accessibility\"}\n" +
+        "• Uygulama & Günlük İşler:\n" +
+        "  - open_app: {\"app\": \"...\"}\n" +
+        "  - open_url: {\"url\": \"https://...\"}\n" +
+        "  - search_in_app: {\"app\": \"youtube\"|\"ytmusic\"|\"spotify\"|\"instagram\"|\"tiktok\"|\"maps\"|\"chrome\"|\"playstore\", \"query\": \"...\", \"play\": false|true}\n" +
+        "  - set_alarm: {\"hour\": 0..23, \"minute\": 0..59, \"label\": \"...\"}\n" +
+        "  - set_timer: {\"seconds\": 300, \"label\": \"...\"}\n" +
+        "  - whatsapp_send: {\"contact_name\": \"...\", \"text\": \"...\", \"auto_send\": true}\n" +
+        "  - sms_send: {\"contact_name\": \"...\", \"text\": \"...\", \"auto_send\": true}\n" +
+        "  - call_contact: {\"contact_name\": \"...\"}\n" +
+        "• Durum & Bitirme:\n" +
+        "  - ask_user: {\"question\": \"...\"}\n" +
+        "  - done: {\"speak\": \"Kısa doğrulanmış sonuç özeti\"}\n" +
+        "Hassas tıklamalarda params içine \"confirm_required\": true ve açıklayıcı \"confirm_text\": \"...\" ekle.\n" +
+        "KESİN KURALLAR:\n" +
+        "1) Think -> Plan -> Act -> Verify: Her turda 'plan' listesini oluştur/güncelle, 'thought' içinde ekranı ve önceki adımın gerçekten gerçekleşip gerçekleşmediğini doğrula, sonra en doğru tek aksiyonu seç.\n" +
+        "2) Gerçek Doğrulama Kuralı: Asla bir işi yapmadan 'çekildi gönderiliyor' deyip 'done' dönme! 'done' YALNIZCA hedef sonuç ekranda gerçekten doğrulandığında çağrılır. Örneğin share_last_shot sonrası WhatsApp önizleme veya 'Şuna gönder' kişi seçici ekranı açıldıysa 'done' DÖNME; yeni ekranı gözlemle, gerekirse kişiyi ara/seç, yeşil Gönder tuşuna confirm_required=true ile bas ve gönderildiğini ekranda doğrula.\n" +
+        "3) Tekrar Ekran Görüntüsü Çekme: has_saved_screenshot=true ise ve ekran değişmediyse tekrar capture_shot çağırma; doğrudan share_last_shot veya sıradaki adıma geç.\n" +
+        "4) Ekran Görüntüsü Gönderme Akışı: (a) hedef uygulamayı/ekranı aç, (b) capture_shot çağır, (c) share_last_shot(app=\"whatsapp\"|\"sms\"|\"share\", contact_name=\"...\", caption=\"...\") çağır, (d) açılan ekranda gerekirse kişiyi seçip son Gönder butonuna confirm_required=true ile tıkla, (e) gönderildiğini ekranda doğrulayınca done dön.\n" +
+        "5) Güvenlik: Mesaj/görsel gönderme, arama, silme, satın alma, ödeme veya hassas butonlarda HER ZAMAN confirm_required=true ve açıklayıcı confirm_text ekle. WhatsApp/SMS metin mesajı ve aramalarda whatsapp_send, sms_send, call_contact kullan.\n" +
+        "6) Takılma Koruması: 'Önceki aksiyon ekranı değiştirmedi' uyarısı varsa AYNI aksiyonu tekrarlama; farklı buton, koordinat, kaydırma (swipe/scroll_and_find) veya back dene (maks. 20 adım).\n" +
+        "7) SoM Önceliği: Etiketli öğelerde tap_id, yalnızca UI ağacında olmayan görsel/ikon/WebView öğelerinde 0..1000 tap_xy kullan.\n" +
+        "8) Kullanıcı kendini düzeltirse (ahh, pardon, yok, hayır, dur, vazgeçtim, değil) yalnızca son düzeltilmiş komutu uygula."
 
     fun sanitizeModel(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
@@ -143,39 +162,66 @@ object GeminiAgentClient {
             .apply()
     }
 
-    fun requestNextAction(
-        ctx: Context,
+    private fun buildUserPrompt(
         goal: String,
         step: Int,
         maxSteps: Int,
         screenInfo: String,
         uiSummary: String,
-        history: List<String>,
-        screenshotBase64: String?,
-        loopWarning: String? = null,
-        secureScreenWarning: String? = null
-    ): AgentAction {
-        val key = getApiKey(ctx)
-        require(key.isNotEmpty()) { "API anahtarı bulunamadı. Özay sohbetine giriş yap." }
-        val model = getModel(ctx)
-        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
-
-        val histText = if (history.isEmpty()) "Yok" else history.takeLast(10).joinToString(" | ")
-        val prompt = buildString {
-            append("Komut: ").append(goal)
-            append("\nAdım: ").append(step).append("/").append(maxSteps)
-            append("\nEkran: ").append(screenInfo)
-            if (!secureScreenWarning.isNullOrBlank()) {
-                append("\nGüvenli Ekran Uyarısı: ").append(secureScreenWarning)
+        currentPlan: List<String>,
+        completedSteps: List<String>,
+        hasSavedScreenshot: Boolean,
+        savedScreenshotPackage: String,
+        loopWarning: String?,
+        secureScreenWarning: String?,
+        extraWarning: String?,
+        jsonCorrectionHint: String?
+    ): String = buildString {
+        append("Kullanıcının Tam Komutu: ").append(goal)
+        append("\nAdım: ").append(step).append("/").append(maxSteps)
+        append("\nMevcut Plan (plan):")
+        if (currentPlan.isEmpty()) {
+            append(" Henüz oluşturulmadı — ilk adımda plan oluştur.")
+        } else {
+            currentPlan.forEachIndexed { idx, item ->
+                append("\n  ").append(idx + 1).append(". ").append(item)
             }
-            if (!loopWarning.isNullOrBlank()) {
-                append("\n").append(loopWarning)
-            }
-            append("\nÖnceki adımlar: ").append(histText)
-            append("\nÖğeler:\n").append(uiSummary)
-            append("\nBir sonraki adımı JSON nesnesi olarak ver.")
         }
+        append("\nTamamlanan Adımlar (completed_steps):")
+        if (completedSteps.isEmpty()) {
+            append(" Yok")
+        } else {
+            completedSteps.takeLast(16).forEach { entry ->
+                append("\n  - ").append(entry)
+            }
+        }
+        append("\nHafızadaki Ekran Görüntüsü: has_saved_screenshot=").append(hasSavedScreenshot)
+        if (hasSavedScreenshot) {
+            append(", çekildiği_uygulama=").append(savedScreenshotPackage.ifBlank { "bilinmiyor" })
+            append(", dosya=last_shot.jpg")
+        }
+        append("\nEkran: ").append(screenInfo)
+        if (!secureScreenWarning.isNullOrBlank()) {
+            append("\nGüvenli Ekran Uyarısı: ").append(secureScreenWarning)
+        }
+        if (!loopWarning.isNullOrBlank()) {
+            append("\n").append(loopWarning)
+        }
+        if (!extraWarning.isNullOrBlank()) {
+            append("\n").append(extraWarning)
+        }
+        append("\nGüncel UI Öğeleri (Set-of-Mark):\n").append(uiSummary)
+        append("\nBir sonraki adımı Think -> Plan -> Act -> Verify JSON nesnesi olarak ver.")
+        if (!jsonCorrectionHint.isNullOrBlank()) {
+            append("\n").append(jsonCorrectionHint)
+        }
+    }
 
+    private fun performGeminiHttpPost(
+        endpoint: String,
+        prompt: String,
+        screenshotBase64: String?
+    ): String {
         val parts = JSONArray().apply {
             put(JSONObject().put("text", prompt))
             if (!screenshotBase64.isNullOrEmpty()) {
@@ -197,7 +243,7 @@ object GeminiAgentClient {
                 "generationConfig",
                 JSONObject()
                     .put("temperature", 0.15)
-                    .put("maxOutputTokens", 450)
+                    .put("maxOutputTokens", 1024)
                     .put("responseMimeType", "application/json")
             )
 
@@ -205,8 +251,8 @@ object GeminiAgentClient {
             requestMethod = "POST"
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Connection", "Keep-Alive")
-            connectTimeout = 8000
-            readTimeout = 25000
+            connectTimeout = 10000
+            readTimeout = 30000
             doOutput = true
         }
 
@@ -225,19 +271,68 @@ object GeminiAgentClient {
             conn.disconnect()
         }
 
-        if (code == 429) {
-            throw QuotaExceededException("Gemini API kotası doldu (429). Biraz bekleyip tekrar dene veya ayarlardan yeni anahtar gir.")
+        if (code == 429 || code in 500..599) {
+            throw HttpRetryableException(code, "HTTP $code")
         }
         if (code !in 200..299) {
-            throw RuntimeException("API $code: ${respText.take(120)}")
+            throw AgentFriendlyException("Sunucu şu an yanıt veremedi (HTTP $code). Lütfen tekrar dene.")
         }
 
         val respJson = JSONObject(respText)
-        val raw = respJson
+        return respJson
             .optJSONArray("candidates")?.optJSONObject(0)
             ?.optJSONObject("content")?.optJSONArray("parts")
             ?.optJSONObject(0)?.optString("text", "").orEmpty()
+    }
 
-        return AgentActionParser.parse(raw)
+    fun requestNextAction(
+        ctx: Context,
+        goal: String,
+        step: Int,
+        maxSteps: Int,
+        screenInfo: String,
+        uiSummary: String,
+        currentPlan: List<String>,
+        completedSteps: List<String>,
+        hasSavedScreenshot: Boolean,
+        savedScreenshotPackage: String,
+        screenshotBase64: String?,
+        loopWarning: String? = null,
+        secureScreenWarning: String? = null,
+        extraWarning: String? = null,
+        shouldAbort: () -> Boolean = { false },
+        onRetryStatus: ((String) -> Unit)? = null
+    ): AgentAction {
+        val key = getApiKey(ctx)
+        require(key.isNotEmpty()) { "API anahtarı bulunamadı. Özay sohbetine giriş yap." }
+        val model = getModel(ctx)
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
+
+        return AgentRetryExecutor.execute(
+            maxTransientRetries = 2,
+            maxJsonRetries = 1,
+            retryDelayMs = 2000L,
+            shouldAbort = shouldAbort,
+            onRetryStatus = onRetryStatus,
+            callModel = { jsonCorrectionHint ->
+                val prompt = buildUserPrompt(
+                    goal = goal,
+                    step = step,
+                    maxSteps = maxSteps,
+                    screenInfo = screenInfo,
+                    uiSummary = uiSummary,
+                    currentPlan = currentPlan,
+                    completedSteps = completedSteps,
+                    hasSavedScreenshot = hasSavedScreenshot,
+                    savedScreenshotPackage = savedScreenshotPackage,
+                    loopWarning = loopWarning,
+                    secureScreenWarning = secureScreenWarning,
+                    extraWarning = extraWarning,
+                    jsonCorrectionHint = jsonCorrectionHint
+                )
+                performGeminiHttpPost(endpoint, prompt, screenshotBase64)
+            },
+            parseAction = { raw -> AgentActionParser.parseStrict(raw) }
+        )
     }
 }

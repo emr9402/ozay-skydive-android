@@ -6,6 +6,7 @@ import android.accessibilityservice.GestureDescription
 import android.app.SearchManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -24,6 +25,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -31,10 +33,12 @@ import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
+import android.provider.Telephony
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.text.InputType
 import android.util.Base64
 import android.util.TypedValue
 import android.view.Display
@@ -52,7 +56,10 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
@@ -72,7 +79,7 @@ class OzayAccessibilityService : AccessibilityService() {
         private const val CONFIRM_TIMEOUT_SECONDS = 45L
         private const val CONFIRM_VOICE_TIMEOUT_MS = 7000L
         private const val VOICE_SILENCE_COMMIT_MS = 2400L
-        private const val MAX_AGENT_STEPS = 18
+        private const val MAX_AGENT_STEPS = 20
         private const val SOM_TARGET_WIDTH = 720
         private const val SOM_JPEG_QUALITY = 75
         private const val MAX_SOM_NODES = 65
@@ -133,11 +140,6 @@ class OzayAccessibilityService : AccessibilityService() {
             "e devlet" to listOf("tr.gov.turkiye.edevlet.kapisi"),
             "edevlet" to listOf("tr.gov.turkiye.edevlet.kapisi")
         )
-
-        private val MULTI_STEP_KEYWORDS_REGEX = Regex(
-            "(?<!\\p{L})(?:ve|ara|yaz|çal|cal|gönder|gonder|mesaj|izle|dinle|bul)(?!\\p{L})",
-            RegexOption.IGNORE_CASE
-        )
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -172,6 +174,7 @@ class OzayAccessibilityService : AccessibilityService() {
     private var cachedApps: List<Pair<String, String>> = emptyList()
     private val listeningSession = AtomicBoolean(false)
     private val voiceBuffer = StringBuilder()
+    private var pendingPartialChunk = ""
     private var commitRunnable: Runnable? = null
     @Volatile
     private var lastSpeechActivityAtMs = 0L
@@ -361,12 +364,12 @@ class OzayAccessibilityService : AccessibilityService() {
         statusDot = dot
 
         val status = TextView(this).apply {
-            text = "Özay Skydive v3.0 Hazır"
+            text = "Özay Skydive v${BuildConfig.VERSION_NAME} Hazır"
             setTextColor(Color.parseColor("#E8F6FF"))
             textSize = 12.5f
             setTypeface(null, Typeface.BOLD)
             maxWidth = dp(245)
-            maxLines = 3
+            maxLines = 4
         }
         statusTv = status
 
@@ -454,15 +457,22 @@ class OzayAccessibilityService : AccessibilityService() {
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.WHITE)
             textSize = 13f
-            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            isSingleLine = false
+            setHorizontallyScrolling(false)
+            maxLines = 4
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_ALWAYS
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            minHeight = dp(36)
             imeOptions = EditorInfo.IME_ACTION_SEND
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#FF080C15"))
                 cornerRadius = dp(12).toFloat()
                 setStroke(dp(1), Color.parseColor("#448AD8FF"))
             }
-            layoutParams = LinearLayout.LayoutParams(dp(195), dp(36))
+            layoutParams = LinearLayout.LayoutParams(dp(195), LinearLayout.LayoutParams.WRAP_CONTENT)
         }
         etOverlayCmd = et
 
@@ -1104,15 +1114,22 @@ class OzayAccessibilityService : AccessibilityService() {
                 setHintTextColor(Color.parseColor("#64748B"))
                 setTextColor(Color.WHITE)
                 textSize = 12.5f
-                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                isSingleLine = false
+                setHorizontallyScrolling(false)
+                maxLines = 4
+                isVerticalScrollBarEnabled = true
+                overScrollMode = View.OVER_SCROLL_ALWAYS
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                minHeight = dp(36)
                 imeOptions = EditorInfo.IME_ACTION_SEND
-                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor("#FF080C15"))
                     cornerRadius = dp(10).toFloat()
                     setStroke(dp(1), Color.parseColor("#448AD8FF"))
                 }
-                layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             etAns.setOnFocusChangeListener { _, hasFocus ->
                 if (hasFocus) setOverlayFocusable(true)
@@ -1273,6 +1290,7 @@ class OzayAccessibilityService : AccessibilityService() {
         commitRunnable?.let { mainHandler.removeCallbacks(it) }
         commitRunnable = null
         voiceBuffer.clear()
+        pendingPartialChunk = ""
         setRunningUi(false)
         mainHandler.post { speechRecognizer?.cancel() }
         setStatus("Durduruldu", "#F59E0B")
@@ -1284,7 +1302,7 @@ class OzayAccessibilityService : AccessibilityService() {
             return
         }
         if (listeningSession.get()) {
-            if (voiceBuffer.isNotBlank()) commitVoiceBuffer() else stopTask()
+            if (voiceBuffer.isNotBlank() || pendingPartialChunk.isNotBlank()) commitVoiceBuffer() else stopTask()
             return
         }
         mainHandler.post {
@@ -1293,6 +1311,7 @@ class OzayAccessibilityService : AccessibilityService() {
                 return@post
             }
             voiceBuffer.clear()
+            pendingPartialChunk = ""
             lastSpeechActivityAtMs = SystemClock.elapsedRealtime()
             commitRunnable?.let { mainHandler.removeCallbacks(it) }
             commitRunnable = null
@@ -1302,6 +1321,12 @@ class OzayAccessibilityService : AccessibilityService() {
             setStatus("🎤 Dinliyorum...", "#34D399")
             listenNextChunk()
         }
+    }
+
+    private fun formatVoicePreview(text: String, suffix: String = ""): String {
+        val compact = text.trim()
+        val display = if (compact.length > 140) "…${compact.takeLast(130)}" else compact
+        return if (suffix.isEmpty()) "🎤 $display" else "🎤 $display$suffix"
     }
 
     private fun scheduleVoiceCommit(delayMs: Long = VOICE_SILENCE_COMMIT_MS) {
@@ -1318,15 +1343,21 @@ class OzayAccessibilityService : AccessibilityService() {
         mainHandler.post {
             speechRecognizer?.cancel()
             btnMic?.text = "🎤 Konuş"
+            val tail = pendingPartialChunk.trim()
+            pendingPartialChunk = ""
+            if (tail.isNotEmpty() && !voiceBuffer.toString().trim().endsWith(tail, ignoreCase = true)) {
+                if (voiceBuffer.isNotEmpty()) voiceBuffer.append(" ")
+                voiceBuffer.append(TurkishText.fixSpeechTypos(tail))
+            }
             val resolved = TurkishText.resolveSelfCorrection(voiceBuffer.toString().trim())
             val cmd = TurkishText.fixSpeechTypos(resolved)
             voiceBuffer.clear()
             if (cmd.isNotEmpty()) {
-                setStatus("⚡ $cmd", "#38BDF8")
+                setStatus(if (cmd.length > 140) "⚡ …${cmd.takeLast(130)}" else "⚡ $cmd", "#38BDF8")
                 runGoal(cmd)
             } else {
                 btnStop?.visibility = View.GONE
-                setStatus("Özay Skydive v3.0 Hazır", "#34D399")
+                setStatus("Özay Skydive v${BuildConfig.VERSION_NAME} Hazır", "#34D399")
             }
         }
     }
@@ -1340,7 +1371,7 @@ class OzayAccessibilityService : AccessibilityService() {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {
                         val cur = voiceBuffer.toString().trim()
-                        setStatus(if (cur.isEmpty()) "🎤 Dinliyorum..." else "🎤 $cur ...", "#34D399")
+                        setStatus(if (cur.isEmpty()) "🎤 Dinliyorum..." else formatVoicePreview(cur, " ..."), "#34D399")
                     }
                     override fun onBeginningOfSpeech() {
                         lastSpeechActivityAtMs = SystemClock.elapsedRealtime()
@@ -1353,10 +1384,11 @@ class OzayAccessibilityService : AccessibilityService() {
                     override fun onPartialResults(partialResults: Bundle?) {
                         val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                         if (partial.isNotEmpty()) {
+                            pendingPartialChunk = partial
                             lastSpeechActivityAtMs = SystemClock.elapsedRealtime()
                             commitRunnable?.let { mainHandler.removeCallbacks(it) }
                             val preview = TurkishText.fixSpeechTypos((voiceBuffer.toString().trim() + " " + partial).trim())
-                            setStatus("🎤 $preview", "#34D399")
+                            setStatus(formatVoicePreview(preview), "#34D399")
                         }
                     }
                     override fun onError(error: Int) {
@@ -1364,6 +1396,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         when (error) {
                             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                                 listeningSession.set(false)
+                                pendingPartialChunk = ""
                                 btnMic?.text = "🎤 Konuş"
                                 btnStop?.visibility = View.GONE
                                 setStatus("Mikrofon izni gerekli", "#EF4444")
@@ -1374,7 +1407,7 @@ class OzayAccessibilityService : AccessibilityService() {
                                 }, 250L)
                             }
                             SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                                if (voiceBuffer.isNotBlank()) {
+                                if (voiceBuffer.isNotBlank() || pendingPartialChunk.isNotBlank()) {
                                     val elapsed = SystemClock.elapsedRealtime() - lastSpeechActivityAtMs
                                     val remaining = VOICE_SILENCE_COMMIT_MS - elapsed
                                     if (remaining > 400L) {
@@ -1393,7 +1426,7 @@ class OzayAccessibilityService : AccessibilityService() {
                                 }
                             }
                             else -> {
-                                if (voiceBuffer.isNotBlank()) {
+                                if (voiceBuffer.isNotBlank() || pendingPartialChunk.isNotBlank()) {
                                     commitVoiceBuffer()
                                 } else {
                                     listeningSession.set(false)
@@ -1408,15 +1441,20 @@ class OzayAccessibilityService : AccessibilityService() {
                         if (!listeningSession.get()) return
                         val chunk = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                         if (chunk.isNotEmpty()) {
+                            pendingPartialChunk = ""
                             lastSpeechActivityAtMs = SystemClock.elapsedRealtime()
-                            if (voiceBuffer.isNotEmpty()) voiceBuffer.append(" ")
-                            voiceBuffer.append(TurkishText.fixSpeechTypos(chunk))
-                            setStatus("🎤 ${voiceBuffer.toString().trim()} · devam edebilirsin", "#34D399")
+                            val fixedChunk = TurkishText.fixSpeechTypos(chunk)
+                            val existing = voiceBuffer.toString().trim()
+                            if (!existing.endsWith(fixedChunk, ignoreCase = true)) {
+                                if (voiceBuffer.isNotEmpty()) voiceBuffer.append(" ")
+                                voiceBuffer.append(fixedChunk)
+                            }
+                            setStatus(formatVoicePreview(voiceBuffer.toString(), " · devam edebilirsin"), "#34D399")
                             scheduleVoiceCommit(VOICE_SILENCE_COMMIT_MS)
                             mainHandler.postDelayed({
                                 if (listeningSession.get()) listenNextChunk()
                             }, 160L)
-                        } else if (voiceBuffer.isNotBlank()) {
+                        } else if (voiceBuffer.isNotBlank() || pendingPartialChunk.isNotBlank()) {
                             val elapsed = SystemClock.elapsedRealtime() - lastSpeechActivityAtMs
                             val remaining = VOICE_SILENCE_COMMIT_MS - elapsed
                             if (remaining > 400L) {
@@ -1958,7 +1996,9 @@ class OzayAccessibilityService : AccessibilityService() {
     }
 
     private fun tryInstantLocalCommand(goal: String): Boolean {
-        val g = TurkishText.foldTrWords(TurkishText.resolveSelfCorrection(goal))
+        val resolved = TurkishText.resolveSelfCorrection(goal)
+        val g = TurkishText.foldTrWords(resolved)
+        if (!LocalShortcutGuard.isShortSingleCommand(resolved, g)) return false
         return when {
             g == "ana ekran" || g == "ana ekrana don" || g == "ana sayfaya don" || g == "ana sayfaya git" -> {
                 performGlobalAction(GLOBAL_ACTION_HOME)
@@ -1997,12 +2037,13 @@ class OzayAccessibilityService : AccessibilityService() {
                 true
             }
             g == "ekran goruntusu al" || g == "screenshot al" || g == "ss al" -> {
-                val ok = takeAndSaveScreenshot()
-                setStatus(if (ok) "✓ Ekran görüntüsü alındı" else "Ekran görüntüsü alınamadı", if (ok) "#34D399" else "#F59E0B")
+                val activePkg = getActiveAppRootNode()?.packageName?.toString().orEmpty()
+                val (ok, msg) = executeCaptureShot(activePkg, saveToGallery = true)
+                setStatus(if (ok) "✓ $msg" else "⚠ $msg", if (ok) "#34D399" else "#F59E0B")
                 true
             }
             Regex("^(.+?)\\s+(?:ac|uygulamasini ac)$").matches(g) &&
-                !MULTI_STEP_KEYWORDS_REGEX.containsMatchIn(g) -> {
+                LocalShortcutGuard.canUseOpenAppShortcut(resolved, g) -> {
                 val appName = g
                     .replace(Regex("\\s+uygulamasini\\s+ac$"), "")
                     .replace(Regex("\\s+ac$"), "")
@@ -2545,16 +2586,21 @@ class OzayAccessibilityService : AccessibilityService() {
         px: Int,
         py: Int,
         pkg: String,
-        act: AgentAction
+        act: AgentAction,
+        extraContext: String = ""
     ): Boolean {
         val label = somNode?.label.orEmpty()
         val resId = somNode?.resId.orEmpty()
         val reason = SensitiveActionGuard.getSensitiveReason(label, resId, pkg, act.confirmRequired)
             ?: return true
-        val desc = act.confirmText.ifBlank {
-            if (label.isNotBlank()) "'$label' işlemine devam edilsin mi?" else "Bu hassas işleme devam edilsin mi?"
+        val desc = when {
+            extraContext.isNotBlank() && (reason == "Mesaj gönderme onayı" || act.confirmRequired) ->
+                "$extraContext gönderilsin mi?"
+            act.confirmText.isNotBlank() -> act.confirmText
+            label.isNotBlank() -> "'$label' işlemine devam edilsin mi?"
+            else -> "Bu hassas işleme devam edilsin mi?"
         }
-        return requestUserConfirmation("$reason: $desc", "Onayla")
+        return requestUserConfirmation("$reason: $desc", if (reason == "Mesaj gönderme onayı") "Gönder" else "Onayla")
     }
 
     private fun executeSetVolume(streamName: String, mode: String, level: Int): String {
@@ -2775,6 +2821,292 @@ class OzayAccessibilityService : AccessibilityService() {
         return tapNodeOrBounds(btn)
     }
 
+    private fun isPackageInstalled(pkg: String): Boolean {
+        return try {
+            packageManager.getPackageInfo(pkg, 0)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun saveJpegToGallery(jpegBytes: ByteArray): Boolean {
+        return try {
+            val fileName = "ozay_skydive_${System.currentTimeMillis()}.jpg"
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Skydive")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+            contentResolver.openOutputStream(uri)?.use { it.write(jpegBytes) } ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val doneValues = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                contentResolver.update(uri, doneValues, null, null)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun executeCaptureShot(activePackage: String, saveToGallery: Boolean): Pair<Boolean, String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            val ok = takeAndSaveScreenshot()
+            return if (ok) {
+                Pair(true, "Sistem ekran görüntüsü alındı (Android 11+ önbellek paylaşımı desteklenmiyor).")
+            } else {
+                Pair(false, "Ekran görüntüsü alınamadı.")
+            }
+        }
+
+        val wasVisible = overlayView?.visibility == View.VISIBLE
+        if (wasVisible) {
+            setOverlayVisibilitySync(false)
+            sleepInterruptible(65L)
+        }
+
+        val latch = CountDownLatch(1)
+        val bitmapRef = AtomicReference<Bitmap?>(null)
+        var isSecure = false
+        var failCode = 0
+
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        var hw: Bitmap? = null
+                        try {
+                            hw = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                            screenshot.hardwareBuffer.close()
+                            if (hw != null) {
+                                bitmapRef.set(hw.copy(Bitmap.Config.ARGB_8888, false))
+                            }
+                        } catch (_: Exception) {
+                            failCode = -2
+                        } finally {
+                            try { hw?.recycle() } catch (_: Exception) {}
+                            if (wasVisible) setOverlayVisibilitySync(true)
+                            latch.countDown()
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        failCode = errorCode
+                        if (Build.VERSION.SDK_INT >= 34 && errorCode == 6) {
+                            isSecure = true
+                        }
+                        if (wasVisible) setOverlayVisibilitySync(true)
+                        latch.countDown()
+                    }
+                }
+            )
+            latch.await(2500L, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            failCode = -3
+        } finally {
+            if (wasVisible) {
+                mainHandler.post {
+                    try { overlayView?.visibility = View.VISIBLE } catch (_: Exception) {}
+                }
+            }
+        }
+
+        val captured = bitmapRef.getAndSet(null)
+        if (isSecure) {
+            try { captured?.recycle() } catch (_: Exception) {}
+            return Pair(false, "Güvenli ekran (FLAG_SECURE) nedeniyle ekran görüntüsü alınamadı.")
+        }
+        if (captured == null) {
+            return Pair(false, "Ekran görüntüsü alınamadı (kod: $failCode).")
+        }
+
+        return try {
+            val sampleRgb = IntArray(256)
+            val sxMin = (captured.width * 0.08f).toInt()
+            val sxSpan = (captured.width * 0.84f).toInt().coerceAtLeast(1)
+            val syMin = (captured.height * 0.08f).toInt()
+            val sySpan = (captured.height * 0.84f).toInt().coerceAtLeast(1)
+            var idx = 0
+            for (gy in 0 until 16) {
+                val py = (syMin + (gy * sySpan) / 15).coerceIn(0, captured.height - 1)
+                for (gx in 0 until 16) {
+                    val px = (sxMin + (gx * sxSpan) / 15).coerceIn(0, captured.width - 1)
+                    sampleRgb[idx++] = captured.getPixel(px, py)
+                }
+            }
+            if (ScreenFrameAnalyzer.isLikelySecureBlackFrame(sampleRgb)) {
+                return Pair(false, "Güvenli ekran (FLAG_SECURE) nedeniyle ekran görüntüsü alınamadı.")
+            }
+
+            val bos = ByteArrayOutputStream()
+            captured.compress(Bitmap.CompressFormat.JPEG, 90, bos)
+            val jpegBytes = bos.toByteArray()
+
+            val shotsDir = File(cacheDir, "skydive_shots").apply { mkdirs() }
+            val outFile = File(shotsDir, "last_shot.jpg")
+            FileOutputStream(outFile).use { it.write(jpegBytes) }
+            AgentState.recordScreenshot(outFile.absolutePath, activePackage)
+
+            val gallerySaved = if (saveToGallery) saveJpegToGallery(jpegBytes) else false
+            val suffix = when {
+                saveToGallery && gallerySaved -> " ve galeriye kaydedildi"
+                saveToGallery -> " (galeri kaydı atlandı)"
+                else -> ""
+            }
+            Pair(true, "Ekran görüntüsü hafızaya kaydedildi (last_shot.jpg)$suffix")
+        } catch (_: Exception) {
+            Pair(false, "Ekran görüntüsü hafızaya kaydedilemedi.")
+        } finally {
+            try { captured.recycle() } catch (_: Exception) {}
+        }
+    }
+
+    private data class ShareShotOutcome(
+        val status: String,
+        val cancelled: Boolean = false,
+        val pendingConfirmContext: String = ""
+    )
+
+    private fun resolvePackageForShare(targetApp: String): String? {
+        if (targetApp.isEmpty() || targetApp == "share" || targetApp == "paylas") return null
+        APP_ALIASES[targetApp]?.firstOrNull { isPackageInstalled(it) }?.let { return it }
+        if (cachedApps.isEmpty()) refreshInstalledAppsCache()
+        return cachedApps.firstOrNull { it.first == targetApp }?.second?.takeIf { isPackageInstalled(it) }
+    }
+
+    private fun executeShareLastShot(app: String, contactName: String, caption: String): ShareShotOutcome {
+        val shotFile = AgentState.lastScreenshotPath
+            ?.let { File(it) }
+            ?.takeIf { it.exists() && it.length() > 0L }
+            ?: File(cacheDir, "skydive_shots/last_shot.jpg").takeIf { it.exists() && it.length() > 0L }
+            ?: return ShareShotOutcome("Hafızada kayıtlı ekran görüntüsü yok. Önce capture_shot çağır.")
+
+        val contentUri = try {
+            FileProvider.getUriForFile(this, "${packageName}.fileprovider", shotFile)
+        } catch (_: Exception) {
+            return ShareShotOutcome("Ekran görüntüsü paylaşım bağlantısı oluşturulamadı.")
+        }
+
+        val candidate = if (contactName.isNotBlank()) {
+            val (cancelledDuringPick, resolved) = resolveContactCandidate(contactName)
+            if (cancelledDuringPick) return ShareShotOutcome("CANCELLED", cancelled = true)
+            resolved
+        } else {
+            null
+        }
+
+        val targetApp = TurkishText.foldTrWords(app)
+        val confirmTarget = when {
+            candidate != null -> "${candidate.displayName} (${ContactMatcher.formatLast4(candidate.rawPhone)})"
+            contactName.isNotBlank() -> contactName
+            else -> targetApp.ifBlank { "seçilen alıcı" }
+        }
+        val pendingContext = "$confirmTarget → ekran görüntüsü${if (caption.isNotBlank()) " ('$caption')" else ""}"
+
+        return try {
+            when {
+                targetApp.contains("whatsapp") || targetApp == "wp" -> {
+                    val waPkg = when {
+                        targetApp.contains("business") && isPackageInstalled("com.whatsapp.w4b") -> "com.whatsapp.w4b"
+                        isPackageInstalled("com.whatsapp") -> "com.whatsapp"
+                        isPackageInstalled("com.whatsapp.w4b") -> "com.whatsapp.w4b"
+                        else -> null
+                    }
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/jpeg"
+                        putExtra(Intent.EXTRA_STREAM, contentUri)
+                        if (caption.isNotBlank()) putExtra(Intent.EXTRA_TEXT, caption)
+                        clipData = ClipData.newRawUri("skydive_shot", contentUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (waPkg != null) setPackage(waPkg)
+                        if (candidate != null) {
+                            val digits = candidate.normalizedPhone.replace(Regex("[^0-9]"), "")
+                            if (digits.isNotEmpty()) putExtra("jid", "$digits@s.whatsapp.net")
+                        }
+                    }
+                    if (waPkg != null) {
+                        try { grantUriPermission(waPkg, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+                        startActivity(intent)
+                        val msg = if (candidate != null) {
+                            "WhatsApp paylaşımı açıldı (kişi: ${candidate.displayName}, jid eklendi). Yeni ekranı kontrol et: kişi seçici açıldıysa '${candidate.displayName}' seç, önizleme açıldıysa yeşil Gönder butonuna confirm_required=true ile bas."
+                        } else if (contactName.isNotBlank()) {
+                            "WhatsApp paylaşımı açıldı (rehberde numara bulunamadı). 'Şuna gönder' ekranında '$contactName' kişisini/grubunu ara ve seç, ardından yeşil Gönder butonuna confirm_required=true ile bas."
+                        } else {
+                            "WhatsApp paylaşımı açıldı. Yeni ekranı gözlemleyip alıcıyı seç ve gönder tuşuna basmadan önce confirm_required=true kullan."
+                        }
+                        ShareShotOutcome(msg, pendingConfirmContext = pendingContext)
+                    } else {
+                        val chooser = Intent.createChooser(intent, "Ekran görüntüsünü paylaş").apply {
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(chooser)
+                        ShareShotOutcome("WhatsApp yüklü bulunamadı, sistem paylaşım menüsü açıldı.", pendingConfirmContext = pendingContext)
+                    }
+                }
+                targetApp == "sms" || targetApp.contains("mesaj") -> {
+                    val smsPkg = listOfNotNull(
+                        Telephony.Sms.getDefaultSmsPackage(this),
+                        "com.google.android.apps.messaging",
+                        "com.samsung.android.messaging"
+                    ).firstOrNull { isPackageInstalled(it) }
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/jpeg"
+                        putExtra(Intent.EXTRA_STREAM, contentUri)
+                        if (caption.isNotBlank()) {
+                            putExtra("sms_body", caption)
+                            putExtra(Intent.EXTRA_TEXT, caption)
+                        }
+                        if (candidate != null) putExtra("address", candidate.rawPhone)
+                        clipData = ClipData.newRawUri("skydive_shot", contentUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (smsPkg != null) setPackage(smsPkg)
+                    }
+                    if (smsPkg != null) {
+                        try { grantUriPermission(smsPkg, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+                        startActivity(intent)
+                    } else {
+                        startActivity(Intent.createChooser(intent, "SMS ile paylaş").apply {
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        })
+                    }
+                    ShareShotOutcome(
+                        "SMS paylaşımı açıldı. Yeni ekranı gözlemle; gerekiyorsa alıcıyı seç ve gönder butonuna confirm_required=true ile bas.",
+                        pendingConfirmContext = pendingContext
+                    )
+                }
+                else -> {
+                    val targetPkg = resolvePackageForShare(targetApp)
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/jpeg"
+                        putExtra(Intent.EXTRA_STREAM, contentUri)
+                        if (caption.isNotBlank()) putExtra(Intent.EXTRA_TEXT, caption)
+                        clipData = ClipData.newRawUri("skydive_shot", contentUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (targetPkg != null) setPackage(targetPkg)
+                    }
+                    if (targetPkg != null) {
+                        try { grantUriPermission(targetPkg, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+                        startActivity(intent)
+                        ShareShotOutcome("Paylaşım ekranı açıldı ($targetApp). Yeni ekranı kontrol ederek devam et.", pendingConfirmContext = pendingContext)
+                    } else {
+                        startActivity(Intent.createChooser(intent, "Ekran görüntüsünü paylaş").apply {
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        })
+                        ShareShotOutcome("Sistem paylaşım menüsü açıldı. Yeni ekranı kontrol ederek devam et.", pendingConfirmContext = pendingContext)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            ShareShotOutcome("Ekran görüntüsü paylaşımı başlatılamadı.")
+        }
+    }
+
     private fun takeAndSaveScreenshot(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
         val wasVisible = overlayView?.visibility == View.VISIBLE
@@ -2814,6 +3146,8 @@ class OzayAccessibilityService : AccessibilityService() {
         "media_control" -> "Medya kontrol ediliyor..."
         "set_alarm" -> "Alarm kuruluyor..."
         "set_timer" -> "Sayaç kuruluyor..."
+        "capture_shot" -> "Ekran görüntüsü hafızaya kaydediliyor..."
+        "share_last_shot" -> "Ekran görüntüsü paylaşılıyor..."
         "save_screenshot" -> "Ekran görüntüsü alınıyor..."
         "lock_screen" -> "Ekran kilitleniyor..."
         "whatsapp_send" -> "WhatsApp hazırlanıyor..."
@@ -2824,6 +3158,7 @@ class OzayAccessibilityService : AccessibilityService() {
         "home" -> "Ana ekrana dönülüyor..."
         "recents" -> "Son uygulamalar açılıyor..."
         "wait" -> "Ekran bekleniyor..."
+        "done" -> "Tamamlandı."
         else -> act.action
     }
 
@@ -2833,12 +3168,17 @@ class OzayAccessibilityService : AccessibilityService() {
         setRunningUi(true)
 
         worker.execute {
-            val history = mutableListOf<String>()
+            val completedSteps = mutableListOf<String>()
+            var currentPlan: List<String> = emptyList()
             val loopGuard = LoopGuard()
             var lastActionDesc = ""
+            var pendingExtraWarning: String? = null
+            var pendingShareConfirmContext = ""
             try {
                 val cleanGoal = TurkishText.fixSpeechTypos(TurkishText.resolveSelfCorrection(goal))
-                if (cleanGoal != goal) setStatus("⚡ $cleanGoal", "#38BDF8")
+                if (cleanGoal != goal) {
+                    setStatus(if (cleanGoal.length > 140) "⚡ …${cleanGoal.takeLast(130)}" else "⚡ $cleanGoal", "#38BDF8")
+                }
                 if (tryInstantLocalCommand(cleanGoal)) return@execute
 
                 for (step in 1..MAX_AGENT_STEPS) {
@@ -2866,7 +3206,7 @@ class OzayAccessibilityService : AccessibilityService() {
 
                     val screenInfo = "${obs.screenWidth}x${obs.screenHeight} paket=${obs.activePackage} (koordinatlar 0..1000 normalize)"
 
-                    // 2. THINK: Ask Gemini with image + SoM node list + history + warnings
+                    // 2. THINK & PLAN: Ask Gemini with full original goal, plan, memory, screenshot status, SoM image + UI tree
                     val act = GeminiAgentClient.requestNextAction(
                         ctx = this,
                         goal = cleanGoal,
@@ -2874,127 +3214,172 @@ class OzayAccessibilityService : AccessibilityService() {
                         maxSteps = MAX_AGENT_STEPS,
                         screenInfo = screenInfo,
                         uiSummary = obs.uiSummaryText,
-                        history = history,
+                        currentPlan = currentPlan,
+                        completedSteps = completedSteps,
+                        hasSavedScreenshot = AgentState.hasSavedScreenshot(),
+                        savedScreenshotPackage = AgentState.lastScreenshotPackage,
                         screenshotBase64 = shot.base64,
                         loopWarning = loopWarning,
-                        secureScreenWarning = secureWarning
+                        secureScreenWarning = secureWarning,
+                        extraWarning = pendingExtraWarning,
+                        shouldAbort = { stopFlag.get() },
+                        onRetryStatus = { msg -> setStatus("Adım $step/$MAX_AGENT_STEPS · $msg", "#FBBF24") }
                     )
+                    pendingExtraWarning = null
 
-                    val actionSig = "${act.action}:${act.id}:${act.x / 15}:${act.y / 15}:${act.direction}:${act.text.take(16)}:${act.app}"
+                    if (act.plan.isNotEmpty()) {
+                        currentPlan = act.plan
+                    }
+
+                    // Block consecutive capture_shot / save_screenshot when screen did not change
+                    if (loopGuard.shouldBlockConsecutiveCapture(act.action)) {
+                        completedSteps.add("Adım $step: ${act.action} engellendi (ekran görüntüsü zaten hafızada: last_shot.jpg)")
+                        pendingExtraWarning = "UYARI: Ekran görüntüsü az önce zaten çekilip hafızaya kaydedildi (last_shot.jpg) ve ekran değişmedi. Tekrar capture_shot/save_screenshot çağırma; doğrudan sıradaki share_last_shot veya tıklama adımına geç!"
+                        sleepInterruptible(150L)
+                        continue
+                    }
+
+                    val actionSig = "${act.action}:${act.id}:${act.x / 15}:${act.y / 15}:${act.direction}:${act.text.take(16)}:${act.app}:${act.contact.take(16)}:${act.url.take(20)}"
                     if (loopGuard.shouldBlockRepeatedAction(actionSig)) {
-                        history.add("Adım $step: aynı aksiyon ($actionSig) takılma nedeniyle engellendi")
+                        completedSteps.add("Adım $step: aynı aksiyon ($actionSig) takılma nedeniyle engellendi")
                         if (loopGuard.unchangedCount >= 4) {
                             setStatus("⚠ Ekran değişmediği için durduruldu", "#F59E0B")
                             break
                         }
+                        pendingExtraWarning = "UYARI: Aynı aksiyon üst üste ekranı değiştirmedi ve engellendi. Farklı buton, koordinat, kaydırma veya geri tuşu dene."
                         continue
                     }
                     loopGuard.recordAction(actionSig)
 
-                    val desc = act.speak.ifBlank { buildShortActionDesc(act) }
-                    lastActionDesc = desc
+                    val pillDesc = act.stepLabel.ifBlank { act.speak.ifBlank { buildShortActionDesc(act) } }
+                    lastActionDesc = pillDesc
                     if (act.action !in setOf("whatsapp_send", "sms_send", "call_contact", "ask_user")) {
-                        setStatus("Adım $step/$MAX_AGENT_STEPS · $desc", "#38BDF8")
+                        setStatus("Adım $step/$MAX_AGENT_STEPS · $pillDesc", "#38BDF8")
                     }
 
-                    // 3. ACT + RE-OBSERVE settle timing
+                    fun confirmTap(node: SomNode?, px: Int, py: Int): Boolean {
+                        val ok = confirmIfSensitiveTap(node, px, py, obs.activePackage, act, pendingShareConfirmContext)
+                        if (ok && pendingShareConfirmContext.isNotBlank()) {
+                            val reason = SensitiveActionGuard.getSensitiveReason(
+                                node?.label.orEmpty(),
+                                node?.resId.orEmpty(),
+                                obs.activePackage,
+                                act.confirmRequired
+                            )
+                            if (reason == "Mesaj gönderme onayı" || act.confirmRequired) {
+                                pendingShareConfirmContext = ""
+                            }
+                        }
+                        return ok
+                    }
+
+                    // 3. ACT + VERIFY settle timing (700–1500 ms)
                     val actionStartMs = SystemClock.elapsedRealtime()
                     var minSettleMs = 800L
-                    var maxWaitMs = 1200L
+                    var maxWaitMs = 1300L
 
                     when (act.action) {
                         "tap_id" -> {
                             val node = obs.nodes.firstOrNull { it.id == act.id }
                             if (node != null) {
-                                if (!confirmIfSensitiveTap(node, node.centerX, node.centerY, obs.activePackage, act)) {
+                                if (!confirmTap(node, node.centerX, node.centerY)) {
                                     setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                     break
                                 }
                                 performTap(node.centerX, node.centerY)
-                                history.add("Adım $step: tap_id([${act.id}] '${node.label.take(20)}') ok")
+                                completedSteps.add("Adım $step: tap_id([${act.id}] '${node.label.take(24)}') ok")
                             } else {
-                                history.add("Adım $step: tap_id([${act.id}]) bulunamadı")
-                                minSettleMs = 300L
-                                maxWaitMs = 500L
+                                completedSteps.add("Adım $step: tap_id([${act.id}]) bulunamadı")
+                                minSettleMs = 350L
+                                maxWaitMs = 600L
                             }
+                            loopGuard.recordExecutedAction(act.action)
                         }
                         "tap_xy" -> {
                             val px = NormalizedCoords.toPixelX(act.x, obs.screenWidth)
                             val py = NormalizedCoords.toPixelY(act.y, obs.screenHeight)
                             val hitNode = findSomNodeAt(obs.nodes, px, py)
-                            if (!confirmIfSensitiveTap(hitNode, px, py, obs.activePackage, act)) {
+                            if (!confirmTap(hitNode, px, py)) {
                                 setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                 break
                             }
                             performTap(px, py)
-                            history.add("Adım $step: tap_xy(${act.x},${act.y}) ok")
+                            completedSteps.add("Adım $step: tap_xy(${act.x},${act.y}) ok")
+                            loopGuard.recordExecutedAction(act.action)
                         }
                         "long_press_id" -> {
                             val node = obs.nodes.firstOrNull { it.id == act.id }
                             if (node != null) {
-                                if (!confirmIfSensitiveTap(node, node.centerX, node.centerY, obs.activePackage, act)) {
+                                if (!confirmTap(node, node.centerX, node.centerY)) {
                                     setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                     break
                                 }
                                 performTap(node.centerX, node.centerY, 600L)
-                                history.add("Adım $step: long_press_id([${act.id}]) ok")
+                                completedSteps.add("Adım $step: long_press_id([${act.id}]) ok")
                             } else {
-                                history.add("Adım $step: long_press_id([${act.id}]) bulunamadı")
-                                minSettleMs = 300L
-                                maxWaitMs = 500L
+                                completedSteps.add("Adım $step: long_press_id([${act.id}]) bulunamadı")
+                                minSettleMs = 350L
+                                maxWaitMs = 600L
                             }
+                            loopGuard.recordExecutedAction(act.action)
                         }
                         "long_press_xy" -> {
                             val px = NormalizedCoords.toPixelX(act.x, obs.screenWidth)
                             val py = NormalizedCoords.toPixelY(act.y, obs.screenHeight)
                             val hitNode = findSomNodeAt(obs.nodes, px, py)
-                            if (!confirmIfSensitiveTap(hitNode, px, py, obs.activePackage, act)) {
+                            if (!confirmTap(hitNode, px, py)) {
                                 setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                 break
                             }
                             performTap(px, py, 600L)
-                            history.add("Adım $step: long_press_xy(${act.x},${act.y}) ok")
+                            completedSteps.add("Adım $step: long_press_xy(${act.x},${act.y}) ok")
+                            loopGuard.recordExecutedAction(act.action)
                         }
                         "double_tap_xy" -> {
                             val px = NormalizedCoords.toPixelX(act.x, obs.screenWidth)
                             val py = NormalizedCoords.toPixelY(act.y, obs.screenHeight)
                             val hitNode = findSomNodeAt(obs.nodes, px, py)
-                            if (!confirmIfSensitiveTap(hitNode, px, py, obs.activePackage, act)) {
+                            if (!confirmTap(hitNode, px, py)) {
                                 setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                 break
                             }
                             performDoubleTap(px, py)
-                            history.add("Adım $step: double_tap_xy(${act.x},${act.y}) ok")
+                            completedSteps.add("Adım $step: double_tap_xy(${act.x},${act.y}) ok")
+                            loopGuard.recordExecutedAction(act.action)
                         }
                         "tap_and_type" -> {
                             val node = if (act.id > 0) obs.nodes.firstOrNull { it.id == act.id } else null
                             val px = node?.centerX ?: NormalizedCoords.toPixelX(act.x, obs.screenWidth)
                             val py = node?.centerY ?: NormalizedCoords.toPixelY(act.y, obs.screenHeight)
-                            if (act.confirmRequired && !confirmIfSensitiveTap(node, px, py, obs.activePackage, act)) {
+                            if (act.confirmRequired && !confirmTap(node, px, py)) {
                                 setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                 break
                             }
                             performTap(px, py)
                             sleepInterruptible(260L)
                             performType(act.text, act.submit)
-                            history.add("Adım $step: tap_and_type(id=${act.id},'${act.text.take(20)}',submit=${act.submit})")
+                            completedSteps.add("Adım $step: tap_and_type(id=${act.id},'${act.text.take(24)}',submit=${act.submit})")
+                            loopGuard.recordExecutedAction(act.action)
                             minSettleMs = 800L
-                            maxWaitMs = 1200L
+                            maxWaitMs = 1300L
                         }
                         "type_text" -> {
                             performType(act.text, act.submit)
-                            history.add("Adım $step: type_text('${act.text.take(24)}',submit=${act.submit})")
+                            completedSteps.add("Adım $step: type_text('${act.text.take(28)}',submit=${act.submit})")
+                            loopGuard.recordExecutedAction(act.action)
                         }
                         "clear_text" -> {
                             val node = if (act.id > 0) obs.nodes.firstOrNull { it.id == act.id } else null
                             val ok = clearTargetOrFocusedText(node)
-                            history.add("Adım $step: clear_text=${if (ok) "ok" else "hata"}")
-                            minSettleMs = 500L
-                            maxWaitMs = 800L
+                            completedSteps.add("Adım $step: clear_text=${if (ok) "ok" else "hata"}")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 700L
+                            maxWaitMs = 1000L
                         }
                         "press_enter" -> {
                             pressEnterOnFocused()
-                            history.add("Adım $step: press_enter")
+                            completedSteps.add("Adım $step: press_enter")
+                            loopGuard.recordExecutedAction(act.action)
                         }
                         "swipe" -> {
                             if (act.x1 in 0..1000 && act.y1 in 0..1000 && act.x2 in 0..1000 && act.y2 in 0..1000) {
@@ -3004,55 +3389,63 @@ class OzayAccessibilityService : AccessibilityService() {
                                     NormalizedCoords.toPixelX(act.x2, obs.screenWidth),
                                     NormalizedCoords.toPixelY(act.y2, obs.screenHeight)
                                 )
-                                history.add("Adım $step: swipe(${act.x1},${act.y1}->${act.x2},${act.y2})")
+                                completedSteps.add("Adım $step: swipe(${act.x1},${act.y1}->${act.x2},${act.y2})")
                             } else {
                                 performSwipe(act.direction)
-                                history.add("Adım $step: swipe(${act.direction})")
+                                completedSteps.add("Adım $step: swipe(${act.direction})")
                             }
-                            minSettleMs = 700L
-                            maxWaitMs = 1100L
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 750L
+                            maxWaitMs = 1200L
                         }
                         "scroll_and_find" -> {
                             val target = act.text.ifBlank { act.query }.ifBlank { act.contact }
                             val hitLabel = scrollAndFindAndTap(target, act.direction, 5)
-                            history.add("Adım $step: scroll_and_find('$target')=${if (hitLabel != null) "bulundu($hitLabel)" else "bulunamadı"}")
-                            minSettleMs = 700L
-                            maxWaitMs = 1200L
+                            completedSteps.add("Adım $step: scroll_and_find('$target')=${if (hitLabel != null) "bulundu($hitLabel)" else "bulunamadı"}")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 750L
+                            maxWaitMs = 1300L
                         }
                         "wait" -> {
                             sleepInterruptible(act.durationMs.coerceIn(200L, 5000L))
-                            history.add("Adım $step: wait(${act.durationMs}ms)")
+                            completedSteps.add("Adım $step: wait(${act.durationMs}ms)")
+                            loopGuard.recordExecutedAction(act.action)
                             continue
                         }
                         "back" -> {
                             performGlobalAction(GLOBAL_ACTION_BACK)
-                            history.add("Adım $step: back")
-                            minSettleMs = 650L
-                            maxWaitMs = 1000L
+                            completedSteps.add("Adım $step: back")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 700L
+                            maxWaitMs = 1100L
                         }
                         "home" -> {
                             performGlobalAction(GLOBAL_ACTION_HOME)
-                            history.add("Adım $step: home")
-                            minSettleMs = 900L
+                            completedSteps.add("Adım $step: home")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 950L
                             maxWaitMs = 1500L
                         }
                         "recents" -> {
                             performGlobalAction(GLOBAL_ACTION_RECENTS)
-                            history.add("Adım $step: recents")
-                            minSettleMs = 700L
-                            maxWaitMs = 1100L
+                            completedSteps.add("Adım $step: recents")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 750L
+                            maxWaitMs = 1200L
                         }
                         "notifications" -> {
                             performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
-                            history.add("Adım $step: notifications")
-                            minSettleMs = 700L
-                            maxWaitMs = 1100L
+                            completedSteps.add("Adım $step: notifications")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 750L
+                            maxWaitMs = 1200L
                         }
                         "quick_settings" -> {
                             performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
-                            history.add("Adım $step: quick_settings")
+                            completedSteps.add("Adım $step: quick_settings")
+                            loopGuard.recordExecutedAction(act.action)
                             minSettleMs = 800L
-                            maxWaitMs = 1200L
+                            maxWaitMs = 1300L
                         }
                         "lock_screen" -> {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -3060,85 +3453,120 @@ class OzayAccessibilityService : AccessibilityService() {
                                 setStatus("✓ Ekran kilitlendi", "#34D399")
                                 break
                             } else {
-                                history.add("Adım $step: lock_screen desteklenmiyor (API<28)")
+                                completedSteps.add("Adım $step: lock_screen desteklenmiyor (API<28)")
+                                loopGuard.recordExecutedAction(act.action)
                             }
                         }
-                        "save_screenshot" -> {
-                            val ok = takeAndSaveScreenshot()
-                            history.add("Adım $step: save_screenshot=${if (ok) "ok" else "hata"}")
+                        "capture_shot", "save_screenshot" -> {
+                            val saveGallery = act.saveToGallery || act.action == "save_screenshot"
+                            val (ok, msg) = executeCaptureShot(obs.activePackage, saveGallery)
+                            completedSteps.add("Adım $step: ${act.action} -> $msg")
+                            if (ok) {
+                                setStatus("Adım $step/$MAX_AGENT_STEPS · $msg", "#34D399")
+                            } else {
+                                setStatus("Adım $step/$MAX_AGENT_STEPS · ⚠ $msg", "#FBBF24")
+                            }
+                            loopGuard.recordExecutedAction(act.action)
                             minSettleMs = 700L
-                            maxWaitMs = 1100L
+                            maxWaitMs = 1000L
+                        }
+                        "share_last_shot" -> {
+                            val outcome = executeShareLastShot(
+                                app = act.app,
+                                contactName = act.contact.ifBlank { act.query },
+                                caption = act.caption.ifBlank { act.text }
+                            )
+                            if (outcome.cancelled) {
+                                setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                                break
+                            }
+                            pendingShareConfirmContext = outcome.pendingConfirmContext
+                            completedSteps.add("Adım $step: share_last_shot -> ${outcome.status}")
+                            loopGuard.recordExecutedAction("share_last_shot")
+                            // Continue loop so Skydive observes WhatsApp/SMS preview or recipient picker and confirms before Send
+                            minSettleMs = 1100L
+                            maxWaitMs = 1500L
                         }
                         "set_volume" -> {
                             val res = executeSetVolume(act.stream, act.mode, act.level)
-                            history.add("Adım $step: set_volume($res)")
-                            minSettleMs = 500L
-                            maxWaitMs = 800L
+                            completedSteps.add("Adım $step: set_volume($res)")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 700L
+                            maxWaitMs = 1000L
                         }
                         "toggle_flashlight" -> {
                             val res = executeToggleFlashlight(act.state)
-                            history.add("Adım $step: toggle_flashlight($res)")
-                            minSettleMs = 350L
-                            maxWaitMs = 600L
+                            completedSteps.add("Adım $step: toggle_flashlight($res)")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 700L
+                            maxWaitMs = 1000L
                         }
                         "media_control" -> {
                             val res = executeMediaControl(act.command)
-                            history.add("Adım $step: media_control($res)")
-                            minSettleMs = 450L
-                            maxWaitMs = 800L
+                            completedSteps.add("Adım $step: media_control($res)")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 700L
+                            maxWaitMs = 1000L
                         }
                         "open_settings" -> {
                             val ok = executeOpenSettings(act.setting)
-                            history.add("Adım $step: open_settings(${act.setting})=${if (ok) "ok" else "hata"}")
+                            completedSteps.add("Adım $step: open_settings(${act.setting})=${if (ok) "ok" else "hata"}")
+                            loopGuard.recordExecutedAction(act.action)
                             minSettleMs = 1000L
                             maxWaitMs = 1500L
                         }
                         "open_app" -> {
                             val ok = launchAppByName(act.app)
-                            history.add("Adım $step: open_app(${act.app})=${if (ok) "ok" else "bulunamadı"}")
-                            minSettleMs = if (ok) 1100L else 350L
-                            maxWaitMs = if (ok) 1500L else 600L
+                            completedSteps.add("Adım $step: open_app(${act.app})=${if (ok) "ok" else "bulunamadı"}")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = if (ok) 1100L else 700L
+                            maxWaitMs = if (ok) 1500L else 950L
                         }
                         "open_url" -> {
                             try {
                                 val u = if (act.url.startsWith("http")) act.url else "https://${act.url}"
                                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                history.add("Adım $step: open_url($u)")
+                                completedSteps.add("Adım $step: open_url($u)")
                                 minSettleMs = 1100L
                                 maxWaitMs = 1500L
                             } catch (_: Exception) {
-                                history.add("Adım $step: open_url hata")
+                                completedSteps.add("Adım $step: open_url hata")
                             }
+                            loopGuard.recordExecutedAction(act.action)
                         }
                         "search_in_app" -> {
                             val ok = executeSearchInApp(act.app, act.query.ifBlank { act.text }, act.play)
-                            history.add("Adım $step: search_in_app(${act.app}, '${act.query}')=${if (ok) "ok" else "hata"}")
+                            completedSteps.add("Adım $step: search_in_app(${act.app}, '${act.query}')=${if (ok) "ok" else "hata"}")
+                            loopGuard.recordExecutedAction(act.action)
                             minSettleMs = 1100L
                             maxWaitMs = 1500L
                         }
                         "set_alarm" -> {
                             val res = executeSetAlarm(act.hour, act.minute, act.label)
-                            history.add("Adım $step: set_alarm($res)")
-                            minSettleMs = 900L
-                            maxWaitMs = 1400L
+                            completedSteps.add("Adım $step: set_alarm($res)")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 950L
+                            maxWaitMs = 1500L
                         }
                         "set_timer" -> {
                             val res = executeSetTimer(act.seconds, act.label)
-                            history.add("Adım $step: set_timer($res)")
-                            minSettleMs = 900L
-                            maxWaitMs = 1400L
+                            completedSteps.add("Adım $step: set_timer($res)")
+                            loopGuard.recordExecutedAction(act.action)
+                            minSettleMs = 950L
+                            maxWaitMs = 1500L
                         }
                         "whatsapp_send" -> {
                             val res = executeWhatsAppSend(act.contact.ifBlank { act.query }, act.text, act.autoSend)
+                            loopGuard.recordExecutedAction(act.action)
                             when (res) {
                                 "CANCELLED" -> {
                                     setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                     break
                                 }
                                 "NOT_FOUND_IN_WA" -> {
-                                    history.add("Adım $step: whatsapp_send(${act.contact}) listede bulunamadı, arama çubuğuyla ara")
-                                    minSettleMs = 600L
-                                    maxWaitMs = 900L
+                                    completedSteps.add("Adım $step: whatsapp_send(${act.contact}) listede bulunamadı, arama çubuğuyla ara")
+                                    minSettleMs = 700L
+                                    maxWaitMs = 1100L
                                 }
                                 else -> {
                                     setStatus("✓ $res", "#34D399")
@@ -3149,15 +3577,16 @@ class OzayAccessibilityService : AccessibilityService() {
                         }
                         "sms_send" -> {
                             val res = executeSmsSend(act.contact.ifBlank { act.query }, act.text, act.autoSend)
+                            loopGuard.recordExecutedAction(act.action)
                             when (res) {
                                 "CANCELLED" -> {
                                     setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                     break
                                 }
                                 "NOT_FOUND" -> {
-                                    history.add("Adım $step: sms_send(${act.contact}) rehberde bulunamadı")
-                                    minSettleMs = 500L
-                                    maxWaitMs = 800L
+                                    completedSteps.add("Adım $step: sms_send(${act.contact}) rehberde bulunamadı")
+                                    minSettleMs = 700L
+                                    maxWaitMs = 1000L
                                 }
                                 else -> {
                                     setStatus("✓ $res", "#34D399")
@@ -3168,6 +3597,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         }
                         "call_contact" -> {
                             val res = executeCallContact(act.contact.ifBlank { act.query })
+                            loopGuard.recordExecutedAction(act.action)
                             when (res) {
                                 "CANCELLED" -> {
                                     setStatus("✕ İşlem iptal edildi", "#F59E0B")
@@ -3175,7 +3605,7 @@ class OzayAccessibilityService : AccessibilityService() {
                                 }
                                 "NOT_FOUND" -> {
                                     launchAppByName("telefon")
-                                    history.add("Adım $step: rehberde bulunamadı, Telefon uygulaması açıldı")
+                                    completedSteps.add("Adım $step: rehberde bulunamadı, Telefon uygulaması açıldı")
                                     minSettleMs = 1000L
                                     maxWaitMs = 1500L
                                 }
@@ -3189,29 +3619,40 @@ class OzayAccessibilityService : AccessibilityService() {
                         "ask_user" -> {
                             val q = act.question.ifBlank { act.speak.ifBlank { "Devam etmek için bilgi verir misin?" } }
                             val answer = requestUserInput(q)
+                            loopGuard.recordExecutedAction(act.action)
                             if (answer == null) {
                                 setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                 break
                             }
-                            history.add("Adım $step: ask_user('$q') -> kullanıcı yanıtı: '$answer'")
+                            completedSteps.add("Adım $step: ask_user('$q') -> kullanıcı yanıtı: '$answer'")
                             continue
                         }
-                        else -> {
-                            val msg = act.speak.ifBlank { "Tamamlandı." }
+                        "done" -> {
+                            val msg = act.speak.ifBlank { act.stepLabel.ifBlank { "Tamamlandı." } }
                             setStatus("✓ $msg", "#34D399")
                             speak(msg)
                             break
+                        }
+                        else -> {
+                            completedSteps.add("Adım $step: bilinmeyen aksiyon '${act.action}' atlandı")
+                            pendingExtraWarning = "UYARI: '${act.action}' geçerli bir aksiyon değil. Sadece sistem isteminde tanımlı aksiyonları kullan."
+                            minSettleMs = 350L
+                            maxWaitMs = 600L
                         }
                     }
 
                     waitForScreenToSettle(actionStartMs, minSettleMs, maxWaitMs)
                 }
+            } catch (_: AgentAbortedException) {
+                // User stopped the task; preserve "Durduruldu" status
             } catch (e: QuotaExceededException) {
-                val warn = e.message ?: "Gemini API kotası doldu (429). Biraz bekleyip tekrar dene."
+                val warn = AgentErrorFormatter.toTurkishMessage(e)
                 setStatus("⚠ $warn", "#F59E0B")
                 speak("API kotası doldu, biraz bekleyip tekrar dene.")
-            } catch (e: Exception) {
-                setStatus("Hata: ${e.message?.take(70)}", "#EF4444")
+            } catch (e: Throwable) {
+                if (e !is Exception && e !is OutOfMemoryError) throw e
+                val friendly = AgentErrorFormatter.toTurkishMessage(e)
+                setStatus("⚠ $friendly", "#F59E0B")
             } finally {
                 cancelPendingConfirm()
                 running.set(false)

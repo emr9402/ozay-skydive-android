@@ -1,7 +1,47 @@
 package com.emr9402.ozayskydive
 
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.Locale
+import javax.net.ssl.SSLException
+
+class AgentFriendlyException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+
+class AgentAbortedException : RuntimeException("cancelled")
+
+class HttpRetryableException(val statusCode: Int, message: String) : RuntimeException(message)
+
+object AgentState {
+    @Volatile var lastScreenshotPath: String? = null
+    @Volatile var lastScreenshotPackage: String = ""
+    @Volatile var lastScreenshotAtMs: Long = 0L
+
+    fun hasSavedScreenshot(): Boolean {
+        val p = lastScreenshotPath ?: return false
+        return try {
+            File(p).let { it.exists() && it.length() > 0L }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun recordScreenshot(path: String, activePackage: String, timestampMs: Long = System.currentTimeMillis()) {
+        lastScreenshotPath = path
+        lastScreenshotPackage = activePackage
+        lastScreenshotAtMs = timestampMs
+    }
+
+    fun clearScreenshot() {
+        lastScreenshotPath = null
+        lastScreenshotPackage = ""
+        lastScreenshotAtMs = 0L
+    }
+}
 
 data class AgentAction(
     val action: String,
@@ -35,100 +75,409 @@ data class AgentAction(
     val question: String = "",
     val confirmRequired: Boolean = false,
     val confirmText: String = "",
-    val speak: String = ""
+    val speak: String = "",
+    val plan: List<String> = emptyList(),
+    val thought: String = "",
+    val stepLabel: String = "",
+    val caption: String = "",
+    val saveToGallery: Boolean = false
 )
 
 object AgentActionParser {
-    fun parse(rawText: String): AgentAction {
-        val cleaned = rawText.trim()
-            .removePrefix("```json")
-            .removePrefix("```")
-            .removeSuffix("```")
-            .trim()
+    private fun stripMarkdownFences(raw: String): String {
+        val trimmed = raw.trim()
+        val withoutStart = when {
+            trimmed.startsWith("```json", ignoreCase = true) -> trimmed.substring(7)
+            trimmed.startsWith("```") -> trimmed.substring(3)
+            else -> trimmed
+        }.trim()
+        return if (withoutStart.endsWith("```")) {
+            withoutStart.substring(0, withoutStart.length - 3).trim()
+        } else {
+            withoutStart
+        }
+    }
 
-        val start = cleaned.indexOf('{')
-        val end = cleaned.lastIndexOf('}')
-        if (start < 0 || end <= start) {
-            return AgentAction(
-                action = "done",
-                speak = cleaned.take(100).ifBlank { "İşlem tamamlandı." }
-            )
+    fun extractFirstJsonObject(rawText: String): String? {
+        val cleaned = stripMarkdownFences(rawText)
+        if (cleaned.isEmpty()) return null
+
+        var i = 0
+        val n = cleaned.length
+        while (i < n) {
+            if (cleaned[i] == '{') {
+                var depth = 0
+                var inString = false
+                var escaped = false
+                var j = i
+                while (j < n) {
+                    val ch = cleaned[j]
+                    if (inString) {
+                        if (escaped) {
+                            escaped = false
+                        } else if (ch == '\\') {
+                            escaped = true
+                        } else if (ch == '"') {
+                            inString = false
+                        }
+                    } else {
+                        when (ch) {
+                            '"' -> inString = true
+                            '{' -> depth++
+                            '}' -> {
+                                depth--
+                                if (depth == 0) {
+                                    val candidate = cleaned.substring(i, j + 1)
+                                    try {
+                                        JSONObject(candidate)
+                                        return candidate
+                                    } catch (_: JSONException) {
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    j++
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun optStr(primary: JSONObject, fallback: JSONObject, vararg keys: String, default: String = ""): String {
+        for (k in keys) {
+            if (primary.has(k) && !primary.isNull(k)) {
+                val v = primary.optString(k, "").trim()
+                if (v.isNotEmpty()) return v
+            }
+        }
+        for (k in keys) {
+            if (fallback.has(k) && !fallback.isNull(k)) {
+                val v = fallback.optString(k, "").trim()
+                if (v.isNotEmpty()) return v
+            }
+        }
+        return default
+    }
+
+    private fun optIntVal(primary: JSONObject, fallback: JSONObject, vararg keys: String, default: Int): Int {
+        for (k in keys) {
+            if (primary.has(k) && !primary.isNull(k)) {
+                val v = primary.optInt(k, Int.MIN_VALUE)
+                if (v != Int.MIN_VALUE) return v
+            }
+        }
+        for (k in keys) {
+            if (fallback.has(k) && !fallback.isNull(k)) {
+                val v = fallback.optInt(k, Int.MIN_VALUE)
+                if (v != Int.MIN_VALUE) return v
+            }
+        }
+        return default
+    }
+
+    private fun optLongVal(primary: JSONObject, fallback: JSONObject, vararg keys: String, default: Long): Long {
+        for (k in keys) {
+            if (primary.has(k) && !primary.isNull(k)) {
+                val v = primary.optLong(k, Long.MIN_VALUE)
+                if (v != Long.MIN_VALUE) return v
+            }
+        }
+        for (k in keys) {
+            if (fallback.has(k) && !fallback.isNull(k)) {
+                val v = fallback.optLong(k, Long.MIN_VALUE)
+                if (v != Long.MIN_VALUE) return v
+            }
+        }
+        return default
+    }
+
+    private fun optBoolVal(primary: JSONObject, fallback: JSONObject, vararg keys: String, default: Boolean): Boolean {
+        for (k in keys) {
+            if (primary.has(k) && !primary.isNull(k)) {
+                return primary.optBoolean(k, default)
+            }
+        }
+        for (k in keys) {
+            if (fallback.has(k) && !fallback.isNull(k)) {
+                return fallback.optBoolean(k, default)
+            }
+        }
+        return default
+    }
+
+    private fun optPlanList(primary: JSONObject, fallback: JSONObject): List<String> {
+        val arr = when {
+            primary.has("plan") && !primary.isNull("plan") -> primary.optJSONArray("plan")
+            fallback.has("plan") && !fallback.isNull("plan") -> fallback.optJSONArray("plan")
+            else -> null
+        } ?: return emptyList()
+
+        val result = ArrayList<String>()
+        for (idx in 0 until arr.length()) {
+            if (!arr.isNull(idx)) {
+                val item = arr.optString(idx, "").trim()
+                if (item.isNotEmpty()) {
+                    result.add(item.take(120))
+                    if (result.size >= 10) break
+                }
+            }
+        }
+        return result
+    }
+
+    fun parseStrict(rawText: String): AgentAction {
+        val jsonStr = extractFirstJsonObject(rawText)
+            ?: throw JSONException("Geçerli JSON nesnesi bulunamadı")
+
+        val obj = JSONObject(jsonStr)
+        val params = if (obj.has("params") && !obj.isNull("params")) {
+            obj.optJSONObject("params") ?: JSONObject()
+        } else {
+            JSONObject()
         }
 
-        val obj = JSONObject(cleaned.substring(start, end + 1))
-        val rawAction = obj.optString("action", "done").lowercase(Locale.ROOT).trim()
+        val rawAction = optStr(obj, params, "action").lowercase(Locale.ROOT)
+        if (rawAction.isEmpty()) {
+            throw JSONException("JSON içinde 'action' alanı eksik")
+        }
+
+        val idVal = optIntVal(params, obj, "id", default = -1)
         val actName = when (rawAction) {
-            "tap" -> if (obj.optInt("id", -1) > 0) "tap_id" else "tap_xy"
-            "long_press" -> if (obj.optInt("id", -1) > 0) "long_press_id" else "long_press_xy"
+            "tap" -> if (idVal > 0) "tap_id" else "tap_xy"
+            "long_press" -> if (idVal > 0) "long_press_id" else "long_press_xy"
             "type" -> "type_text"
             "double_tap" -> "double_tap_xy"
+            "screenshot", "take_screenshot" -> "capture_shot"
             else -> rawAction
         }
 
-        val rawSetting = obj.optString("setting", "").ifBlank { obj.optString("target", "") }
-        val rawTextField = obj.optString("text", "").ifBlank { obj.optString("message", "") }
-        val rawSeconds = if (obj.has("seconds")) {
-            obj.optInt("seconds", -1)
-        } else if (obj.has("minutes")) {
-            val m = obj.optInt("minutes", -1)
-            if (m >= 0) m * 60 else -1
-        } else {
-            -1
+        val rawSetting = optStr(params, obj, "setting", "target").lowercase(Locale.ROOT)
+        val rawTextField = optStr(params, obj, "text", "message")
+        val rawCaption = optStr(params, obj, "caption", "text", "message")
+        val rawSeconds = when {
+            (params.has("seconds") && !params.isNull("seconds")) || (obj.has("seconds") && !obj.isNull("seconds")) ->
+                optIntVal(params, obj, "seconds", default = -1)
+            (params.has("minutes") && !params.isNull("minutes")) || (obj.has("minutes") && !obj.isNull("minutes")) -> {
+                val m = optIntVal(params, obj, "minutes", default = -1)
+                if (m >= 0) m * 60 else -1
+            }
+            else -> -1
         }
-        val rawDurationMs = when {
-            obj.has("duration_ms") -> obj.optLong("duration_ms", 1000L)
-            obj.has("durationMs") -> obj.optLong("durationMs", 1000L)
-            else -> 1000L
-        }.coerceIn(200L, 5000L)
+        val rawDurationMs = optLongVal(params, obj, "duration_ms", "durationMs", default = 1000L)
+            .coerceIn(200L, 5000L)
 
-        val autoSend = when {
-            obj.has("auto_send") -> obj.optBoolean("auto_send", true)
-            obj.has("autoSend") -> obj.optBoolean("autoSend", true)
-            else -> true
-        }
-        val confirmRequired = when {
-            obj.has("confirm_required") -> obj.optBoolean("confirm_required", false)
-            obj.has("confirmRequired") -> obj.optBoolean("confirmRequired", false)
-            else -> false
-        }
-        val confirmText = obj.optString("confirm_text", "").ifBlank {
-            obj.optString("confirmText", "")
-        }
+        val stepLabel = optStr(obj, params, "step_label", "stepLabel", "speak")
+        val thought = optStr(obj, params, "thought", "reasoning")
+        val speak = optStr(params, obj, "speak", "step_label", "stepLabel", "message")
 
         return AgentAction(
             action = actName,
-            id = obj.optInt("id", -1),
-            x = obj.optInt("x", 500),
-            y = obj.optInt("y", 500),
-            x1 = obj.optInt("x1", -1),
-            y1 = obj.optInt("y1", -1),
-            x2 = obj.optInt("x2", -1),
-            y2 = obj.optInt("y2", -1),
+            id = idVal,
+            x = optIntVal(params, obj, "x", default = 500),
+            y = optIntVal(params, obj, "y", default = 500),
+            x1 = optIntVal(params, obj, "x1", default = -1),
+            y1 = optIntVal(params, obj, "y1", default = -1),
+            x2 = optIntVal(params, obj, "x2", default = -1),
+            y2 = optIntVal(params, obj, "y2", default = -1),
             text = rawTextField,
-            app = obj.optString("app", "").trim(),
-            contact = obj.optString("contact", "").trim(),
-            query = obj.optString("query", "").trim(),
-            url = obj.optString("url", "").trim(),
-            direction = obj.optString("direction", "up").lowercase(Locale.ROOT).trim(),
-            submit = obj.optBoolean("submit", false),
-            play = obj.optBoolean("play", false),
-            autoSend = autoSend,
-            stream = obj.optString("stream", "media").lowercase(Locale.ROOT).trim(),
-            mode = obj.optString("mode", "").lowercase(Locale.ROOT).trim(),
-            level = obj.optInt("level", -1),
-            state = obj.optString("state", "toggle").lowercase(Locale.ROOT).trim(),
-            command = obj.optString("command", "play_pause").lowercase(Locale.ROOT).trim(),
-            setting = rawSetting.lowercase(Locale.ROOT).trim(),
-            hour = obj.optInt("hour", -1),
-            minute = obj.optInt("minute", 0),
+            app = optStr(params, obj, "app"),
+            contact = optStr(params, obj, "contact_name", "contact"),
+            query = optStr(params, obj, "query"),
+            url = optStr(params, obj, "url"),
+            direction = optStr(params, obj, "direction", default = "up").lowercase(Locale.ROOT),
+            submit = optBoolVal(params, obj, "submit", default = false),
+            play = optBoolVal(params, obj, "play", default = false),
+            autoSend = optBoolVal(params, obj, "auto_send", "autoSend", default = true),
+            stream = optStr(params, obj, "stream", default = "media").lowercase(Locale.ROOT),
+            mode = optStr(params, obj, "mode").lowercase(Locale.ROOT),
+            level = optIntVal(params, obj, "level", default = -1),
+            state = optStr(params, obj, "state", default = "toggle").lowercase(Locale.ROOT),
+            command = optStr(params, obj, "command", default = "play_pause").lowercase(Locale.ROOT),
+            setting = rawSetting,
+            hour = optIntVal(params, obj, "hour", default = -1),
+            minute = optIntVal(params, obj, "minute", default = 0),
             seconds = rawSeconds,
-            label = obj.optString("label", "").trim(),
+            label = optStr(params, obj, "label"),
             durationMs = rawDurationMs,
-            question = obj.optString("question", "").trim(),
-            confirmRequired = confirmRequired,
-            confirmText = confirmText.trim(),
-            speak = obj.optString("speak", "").trim()
+            question = optStr(params, obj, "question"),
+            confirmRequired = optBoolVal(params, obj, "confirm_required", "confirmRequired", default = false),
+            confirmText = optStr(params, obj, "confirm_text", "confirmText"),
+            speak = speak,
+            plan = optPlanList(obj, params),
+            thought = thought,
+            stepLabel = stepLabel,
+            caption = rawCaption,
+            saveToGallery = optBoolVal(params, obj, "save_to_gallery", "saveToGallery", default = false)
         )
+    }
+
+    fun parse(rawText: String): AgentAction = parseStrict(rawText)
+}
+
+object AgentRetryExecutor {
+    fun sleepInterruptibly(delayMs: Long, sleepFn: (Long) -> Unit, shouldAbort: () -> Boolean) {
+        var remaining = delayMs.coerceAtLeast(0L)
+        while (remaining > 0L) {
+            if (shouldAbort()) throw AgentAbortedException()
+            val slice = remaining.coerceAtMost(100L)
+            sleepFn(slice)
+            remaining -= slice
+        }
+        if (shouldAbort()) throw AgentAbortedException()
+    }
+
+    fun execute(
+        maxTransientRetries: Int = 2,
+        maxJsonRetries: Int = 1,
+        retryDelayMs: Long = 2000L,
+        sleepFn: (Long) -> Unit = { Thread.sleep(it) },
+        shouldAbort: () -> Boolean = { false },
+        onRetryStatus: ((String) -> Unit)? = null,
+        callModel: (jsonCorrectionHint: String?) -> String,
+        parseAction: (String) -> AgentAction = { AgentActionParser.parseStrict(it) }
+    ): AgentAction {
+        for (jsonAttempt in 0..maxJsonRetries) {
+            if (shouldAbort()) throw AgentAbortedException()
+            val hint = if (jsonAttempt == 0) {
+                null
+            } else {
+                "Önceki yanıtın geçerli JSON değildi. Sadece tek bir geçerli JSON nesnesi döndür; başka açıklama veya markdown yazma."
+            }
+
+            var rawText: String? = null
+            for (transientAttempt in 0..maxTransientRetries) {
+                if (shouldAbort()) throw AgentAbortedException()
+                try {
+                    rawText = callModel(hint)
+                    break
+                } catch (e: HttpRetryableException) {
+                    if (shouldAbort()) throw AgentAbortedException()
+                    val isQuota = e.statusCode == 429
+                    val isTransient = isQuota || e.statusCode in 500..599
+                    if (isTransient && transientAttempt < maxTransientRetries) {
+                        val msg = if (isQuota) {
+                            "⏳ API yoğun (429), 2 sn bekleniyor (${transientAttempt + 1}/$maxTransientRetries)..."
+                        } else {
+                            "⏳ Sunucu geçici hata (${e.statusCode}), tekrar deneniyor (${transientAttempt + 1}/$maxTransientRetries)..."
+                        }
+                        onRetryStatus?.invoke(msg)
+                        sleepInterruptibly(retryDelayMs, sleepFn, shouldAbort)
+                    } else if (isQuota) {
+                        throw QuotaExceededException(
+                            "Gemini API kotası doldu (429). Biraz bekleyip tekrar dene veya ayarlardan yeni anahtar gir."
+                        )
+                    } else {
+                        throw AgentFriendlyException(
+                            "Sunucu şu an yanıt veremedi (HTTP ${e.statusCode}). Lütfen tekrar dene.",
+                            e
+                        )
+                    }
+                } catch (e: SocketTimeoutException) {
+                    if (shouldAbort()) throw AgentAbortedException()
+                    if (transientAttempt < maxTransientRetries) {
+                        onRetryStatus?.invoke(
+                            "⏳ Bağlantı zaman aşımı, tekrar deneniyor (${transientAttempt + 1}/$maxTransientRetries)..."
+                        )
+                        sleepInterruptibly(retryDelayMs, sleepFn, shouldAbort)
+                    } else {
+                        throw AgentFriendlyException(
+                            "Bağlantı zaman aşımına uğradı. İnternetini kontrol edip tekrar dene.",
+                            e
+                        )
+                    }
+                }
+            }
+
+            val response = rawText
+                ?: throw AgentFriendlyException("Sunucudan yanıt alınamadı. Lütfen tekrar dene.")
+
+            try {
+                return parseAction(response)
+            } catch (e: JSONException) {
+                if (shouldAbort()) throw AgentAbortedException()
+                if (jsonAttempt < maxJsonRetries) {
+                    onRetryStatus?.invoke("⏳ Yanıt biçimi düzeltiliyor...")
+                } else {
+                    throw AgentFriendlyException(
+                        "Yapay zeka geçerli yanıt üretemedi. Lütfen tekrar dene.",
+                        e
+                    )
+                }
+            }
+        }
+
+        throw AgentFriendlyException("Yapay zeka geçerli yanıt üretemedi. Lütfen tekrar dene.")
+    }
+}
+
+object LocalShortcutGuard {
+    const val MAX_SHORTCUT_WORDS = 4
+
+    private val CONJUNCTION_BLOCK_TOKENS = setOf(
+        "ve", "sonra", "ardindan", "girip", "acip", "cekip", "alip", "bakip",
+        "bulup", "secip", "yazip", "gonderip", "at", "gonder", "yolla",
+        "paylas", "veya", "ama", "fakat", "diye"
+    )
+
+    private val MULTI_INTENT_TOKENS = CONJUNCTION_BLOCK_TOKENS + setOf(
+        "once", "ile", "yaz", "ara", "bul", "cal", "izle", "dinle",
+        "mesaj", "tikla", "bas", "kaydir", "kur", "ayarla", "kapat",
+        "sil", "foto", "fotograf", "resim", "video", "kisiye", "sohbet",
+        "oradan", "buradan"
+    )
+
+    private val OPEN_APP_EXTRA_BLOCK_TOKENS = setOf(
+        "ekran", "goruntusu", "goruntu", "screenshot", "ss"
+    )
+
+    private fun hasChainingPunctuation(rawGoal: String): Boolean =
+        rawGoal.contains(',') || rawGoal.contains(';') || rawGoal.contains('\n') || rawGoal.contains("...")
+
+    fun isShortSingleCommand(rawGoal: String, foldedWords: String): Boolean {
+        if (hasChainingPunctuation(rawGoal)) return false
+        val tokens = foldedWords.split(" ").filter { it.isNotEmpty() }
+        if (tokens.isEmpty() || tokens.size > MAX_SHORTCUT_WORDS) return false
+        return tokens.none { it in CONJUNCTION_BLOCK_TOKENS }
+    }
+
+    fun canUseOpenAppShortcut(rawGoal: String, foldedWords: String): Boolean {
+        if (!isShortSingleCommand(rawGoal, foldedWords)) return false
+        val tokens = foldedWords.split(" ").filter { it.isNotEmpty() }
+        return tokens.none { it in MULTI_INTENT_TOKENS || it in OPEN_APP_EXTRA_BLOCK_TOKENS }
+    }
+}
+
+object AgentErrorFormatter {
+    fun toTurkishMessage(t: Throwable): String = when (t) {
+        is QuotaExceededException ->
+            t.message?.takeIf { it.isNotBlank() }
+                ?: "Gemini API kotası doldu (429). Biraz bekleyip tekrar dene."
+        is AgentFriendlyException ->
+            t.message?.takeIf { it.isNotBlank() }
+                ?: "İşlem tamamlanamadı. Lütfen tekrar dene."
+        is IllegalArgumentException -> {
+            val msg = t.message.orEmpty()
+            if (msg.contains("API anahtarı", ignoreCase = true)) {
+                msg
+            } else {
+                "Beklenmeyen bir sorun oluştu, işlem güvenle durduruldu."
+            }
+        }
+        is SocketTimeoutException ->
+            "Bağlantı zaman aşımına uğradı. İnternetini kontrol edip tekrar dene."
+        is UnknownHostException, is ConnectException, is SSLException, is IOException ->
+            "İnternet bağlantısında sorun oluştu. Bağlantını kontrol edip tekrar dene."
+        is JSONException ->
+            "Yapay zeka yanıtı çözümlenemedi. Lütfen tekrar dene."
+        is SecurityException ->
+            "Gerekli izin eksik. Skydive panelinden izinleri kontrol et."
+        is OutOfMemoryError ->
+            "Cihaz belleği yetersiz kaldı; işlem güvenle durduruldu."
+        else ->
+            "Beklenmeyen bir sorun oluştu, işlem güvenle durduruldu."
     }
 }
 
@@ -250,15 +599,23 @@ object ScreenFrameAnalyzer {
 }
 
 class LoopGuard {
+    private companion object {
+        val CAPTURE_ACTIONS = setOf("capture_shot", "save_screenshot")
+    }
+
     private var lastScreenSig: String? = null
+    private var currentScreenSig: String? = null
     private var consecutiveUnchangedSteps: Int = 0
     private var lastActionSig: String? = null
     private var sameActionStreak: Int = 0
+    private var lastExecutedActionName: String? = null
+    private var lastCaptureScreenSig: String? = null
 
     val unchangedCount: Int
         get() = consecutiveUnchangedSteps
 
     fun observeScreen(screenSig: String): Int {
+        currentScreenSig = screenSig
         if (lastScreenSig == screenSig) {
             consecutiveUnchangedSteps++
         } else {
@@ -274,8 +631,8 @@ class LoopGuard {
         if (consecutiveUnchangedSteps < 2) return null
         val desc = lastActionDesc.ifBlank { "son aksiyon" }
         return "UYARI: Önceki $consecutiveUnchangedSteps adımda ekran hiç değişmedi (son: $desc). " +
-            "Önceki aksiyon ekranı değiştirmedi; farklı bir yöntem, kaydırma (swipe/scroll_and_find), " +
-            "geri tuşu veya farklı bir ID/koordinat dene. Aynı aksiyonu tekrarlama."
+            "Önceki aksiyon ekranı değiştirmedi; farklı bir buton, koordinat, kaydırma (swipe/scroll_and_find), " +
+            "geri tuşu veya farklı bir yöntem dene. Aynı aksiyonu tekrarlama."
     }
 
     fun shouldBlockRepeatedAction(actionSig: String): Boolean {
@@ -285,12 +642,28 @@ class LoopGuard {
             sameActionStreak >= 2
     }
 
+    fun shouldBlockConsecutiveCapture(actionName: String): Boolean {
+        val normalized = actionName.lowercase(Locale.ROOT).trim()
+        return normalized in CAPTURE_ACTIONS &&
+            lastExecutedActionName in CAPTURE_ACTIONS &&
+            lastCaptureScreenSig != null &&
+            lastCaptureScreenSig == currentScreenSig
+    }
+
     fun recordAction(actionSig: String) {
         if (actionSig == lastActionSig) {
             sameActionStreak++
         } else {
             lastActionSig = actionSig
             sameActionStreak = 1
+        }
+    }
+
+    fun recordExecutedAction(actionName: String) {
+        val normalized = actionName.lowercase(Locale.ROOT).trim()
+        lastExecutedActionName = normalized
+        if (normalized in CAPTURE_ACTIONS) {
+            lastCaptureScreenSig = currentScreenSig
         }
     }
 }
@@ -321,12 +694,17 @@ object SensitiveActionGuard {
 
     private val MESSAGING_SEND_ID_SUFFIXES = listOf(
         ":id/send",
+        ":id/send_btn",
+        ":id/fab_send",
+        ":id/send_media_button",
         ":id/send_message_button_icon",
         ":id/send_button",
         ":id/chat_send_btn"
     )
 
-    private val MESSAGING_SEND_LABELS = setOf("gonder", "send", "sms gonder")
+    private val MESSAGING_SEND_LABELS = setOf(
+        "gonder", "send", "sms gonder", "mesaj gonder", "resmi gonder", "fotografi gonder"
+    )
 
     private val CALL_ID_SUFFIXES = listOf(
         ":id/dialpad_floating_action_button",
@@ -359,6 +737,9 @@ object SensitiveActionGuard {
         if (lowerPkg in MESSAGING_PACKAGES || lowerId.contains("whatsapp") || lowerId.contains("messaging")) {
             if (MESSAGING_SEND_ID_SUFFIXES.any { lowerId.endsWith(it) } ||
                 lowerId == "send" ||
+                lowerId == "send_btn" ||
+                lowerId == "fab_send" ||
+                lowerId == "send_media_button" ||
                 lowerId == "send_message_button_icon" ||
                 lowerId == "send_button" ||
                 foldedWords in MESSAGING_SEND_LABELS
