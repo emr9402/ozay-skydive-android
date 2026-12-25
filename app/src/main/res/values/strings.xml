@@ -2,4 +2,10 @@
 <resources>
     <string name="app_name">Özay</string>
     <string name="acc_desc">Özay Skydive sesli ve yazılı komutlarla ekranını okuyup dokunarak kontrol etmeni sağlar.</string>
+    <string name="widget_label">Özay &amp; Skydive</string>
+    <string name="widget_description">Özay sohbet, Skydive sesli komut ve yüzen kısayoluna tek dokunuşla erişim.</string>
+    <string name="widget_prompt">Özay\'a sor...</string>
+    <string name="widget_logo_desc">Özay logosu</string>
+    <string name="widget_voice_desc">Skydive sesli komut başlat</string>
+    <string name="widget_orb_desc">Skydive kısayolunu aç veya kapat</string>
 </resources>
