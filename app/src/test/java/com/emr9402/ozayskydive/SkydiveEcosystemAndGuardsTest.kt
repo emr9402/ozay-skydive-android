@@ -586,8 +586,8 @@ class SkydiveEcosystemAndGuardsTest {
             html502Server.stop()
         }
 
-        // 4) Real HTTP 500 -> 502 -> 504 -> 429 -> 200 chain succeeds on model #5
-        val statusSeq = listOf(500, 502, 504, 429)
+        // 4) Real HTTP 500 -> 502 -> 429 -> 200 chain succeeds on model #4
+        val statusSeq = listOf(500, 502, 429)
         val chainServer = MockGeminiServer { _, _, idx ->
             if (idx <= statusSeq.size) {
                 val c = statusSeq[idx - 1]

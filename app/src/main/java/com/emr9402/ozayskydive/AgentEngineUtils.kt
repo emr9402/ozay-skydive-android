@@ -86,7 +86,11 @@ data class AgentAction(
     val clearFirst: Boolean = false,
     val annotations: List<ScreenAnnotation> = emptyList(),
     val expectedScreen: String = "",
-    val progress: String = ""
+    val progress: String = "",
+    val reply: String = "",
+    val answer: String = "",
+    val platform: String = "",
+    val playlistName: String = ""
 )
 
 enum class ActionSpeedProfile(
@@ -504,6 +508,13 @@ object AgentActionParser {
             "tamamlandi", "bitti", "done", "completed" -> "tamamlandi"
             else -> rawProgress
         }
+        val parsedReply = optStr(obj, JSONObject(), "reply")
+        val parsedAnswer = optStr(params, obj, "answer").ifBlank {
+            if (actName == "answer_from_ozay") parsedReply.ifBlank { rawTextField } else ""
+        }
+        val parsedApp = optStr(params, obj, "app")
+        val parsedPlatform = optStr(params, obj, "platform").ifBlank { parsedApp }
+        val parsedPlaylistName = optStr(params, obj, "name", "playlist_name", "playlist")
 
         return AgentAction(
             action = actName,
@@ -515,7 +526,7 @@ object AgentActionParser {
             x2 = optIntVal(params, obj, "x2", default = -1),
             y2 = optIntVal(params, obj, "y2", default = -1),
             text = rawTextField,
-            app = optStr(params, obj, "app"),
+            app = parsedApp,
             contact = optStr(params, obj, "contact_name", "contact"),
             query = optStr(params, obj, "query"),
             url = optStr(params, obj, "url"),
@@ -546,7 +557,11 @@ object AgentActionParser {
             clearFirst = optBoolVal(params, obj, "clear_first", "clearFirst", default = false),
             annotations = parsedAnnotations,
             expectedScreen = expectedScreen,
-            progress = normalizedProgress
+            progress = normalizedProgress,
+            reply = parsedReply,
+            answer = parsedAnswer,
+            platform = parsedPlatform,
+            playlistName = parsedPlaylistName
         )
     }
 
@@ -1920,8 +1935,7 @@ object ModelChainExecutor {
         "gemini-3.8-flash",
         "gemini-helium",
         "gemini-3.6-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite"
+        "gemini-3.5-flash-lite"
     )
     val RETRYABLE_HTTP_CODES: Set<Int> = setOf(429, 500, 502, 503, 504)
     const val SWITCH_DELAY_MS: Long = 600L

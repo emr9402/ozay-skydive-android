@@ -17,6 +17,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.webkit.GeolocationPermissions
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -119,10 +120,12 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.btnCheckUpdate).background = makeBox("#FF1A2234", "#338AD8FF", 14)
     }
 
+    private val ozaySyncLock = Any()
+
     private val keySyncRunnable = object : Runnable {
         override fun run() {
-            syncKeyFromWebView()
-            val delayMs = if (GeminiAgentClient.getApiKey(this@MainActivity).isEmpty()) 3000L else 12000L
+            syncOzayFromWebView()
+            val delayMs = if (GeminiAgentClient.getApiKey(this@MainActivity).isEmpty()) 3000L else 15000L
             syncHandler.postDelayed(this, delayMs)
         }
     }
@@ -156,7 +159,7 @@ class MainActivity : AppCompatActivity() {
         tvCurrentVersion = findViewById(R.id.tvCurrentVersion)
         badgeUpdate = findViewById(R.id.badgeUpdate)
 
-        tvVersionSub.text = "v${BuildConfig.VERSION_NAME} · Tam Erişimli Süper Ajan"
+        tvVersionSub.text = "v${BuildConfig.VERSION_NAME} · Hızlı & Odaklı Asistan"
         tvCurrentVersion.text = "Mevcut Sürüm: v${BuildConfig.VERSION_NAME}"
         badgeUpdate.background = makeBox("#2638BDF8", "#6638BDF8", 999)
         badgeUpdate.setTextColor(Color.parseColor("#8AD8FF"))
@@ -217,6 +220,8 @@ class MainActivity : AppCompatActivity() {
             cacheMode = WebSettings.LOAD_DEFAULT
         }
 
+        webView.addJavascriptInterface(OzayBridge(), "OzayBridge")
+
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url.toString()
@@ -233,7 +238,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
-                syncKeyFromWebView()
+                syncOzayFromWebView()
             }
         }
 
@@ -273,23 +278,67 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl("https://emr9402.github.io/ozay-asistan/")
     }
 
-    private fun syncKeyFromWebView() {
-        webView.evaluateJavascript("(function(){try{return localStorage.getItem('cfg')||''}catch(e){return ''}})()") { raw ->
+    inner class OzayBridge {
+        @JavascriptInterface
+        fun syncOzayContext(json: String) {
+            saveOzayContextJson(json)
+        }
+    }
+
+    private fun optCleanString(obj: JSONObject, key: String): String =
+        if (!obj.has(key) || obj.isNull(key)) "" else obj.optString(key, "").trim()
+
+    private fun saveOzayContextJson(json: String) {
+        try {
+            val trimmed = json.trim()
+            if (trimmed.length < 2 || !trimmed.startsWith("{")) return
+            val root = JSONObject(trimmed)
+            if (root.length() == 0) return
+
+            var keyChanged = false
+            synchronized(ozaySyncLock) {
+                val snapshot = OzayContextStore.saveRawJson(this@MainActivity, trimmed)
+                val cfgObj: JSONObject? = when (val rawCfg = root.opt("cfg")) {
+                    is JSONObject -> rawCfg
+                    is String -> rawCfg.trim()
+                        .takeIf { it.startsWith("{") }
+                        ?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    else -> null
+                }
+                val key = cfgObj?.let { optCleanString(it, "key") }.orEmpty()
+                val rawModel = if (cfgObj != null) {
+                    optCleanString(cfgObj, "model")
+                } else {
+                    snapshot.cfgModel.trim()
+                }
+                if (key.isNotEmpty() && GeminiAgentClient.getApiKey(this@MainActivity) != key) {
+                    val explicitModel = rawModel.takeIf { it.isNotEmpty() }?.let {
+                        GeminiAgentClient.sanitizeModel(it)
+                    }
+                    GeminiAgentClient.saveKeyOrInvite(this@MainActivity, key, explicitModel)
+                    keyChanged = true
+                } else if (rawModel.isNotEmpty()) {
+                    val sanitizedModel = GeminiAgentClient.sanitizeModel(rawModel)
+                    if (GeminiAgentClient.getModel(this@MainActivity) != sanitizedModel) {
+                        GeminiAgentClient.setModel(this@MainActivity, sanitizedModel)
+                    }
+                }
+            }
+            if (keyChanged) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) refreshStatus()
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun syncOzayFromWebView() {
+        webView.evaluateJavascript(OZAY_SYNC_JS) { raw ->
             try {
                 if (raw == null || raw == "null" || raw.length < 4) return@evaluateJavascript
                 val unquoted = JSONObject("{\"v\":$raw}").getString("v")
                 if (unquoted.isNotBlank()) {
-                    val cfg = JSONObject(unquoted)
-                    val key = cfg.optString("key", "").trim()
-                    val sanitizedModel = GeminiAgentClient.sanitizeModel(cfg.optString("model", ""))
-                    var changed = false
-                    if (key.isNotEmpty() && GeminiAgentClient.getApiKey(this) != key) {
-                        GeminiAgentClient.saveKeyOrInvite(this, key, sanitizedModel)
-                        changed = true
-                    } else if (GeminiAgentClient.getModel(this) != sanitizedModel) {
-                        GeminiAgentClient.setModel(this, sanitizedModel)
-                    }
-                    if (changed) refreshStatus()
+                    saveOzayContextJson(unquoted)
                 }
             } catch (_: Exception) {}
         }
@@ -297,7 +346,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupSkydivePanel() {
         findViewById<View>(R.id.btnOpenSkydive).setOnClickListener {
-            syncKeyFromWebView()
+            syncOzayFromWebView()
             refreshStatus()
             skydivePanel.visibility = View.VISIBLE
         }
@@ -324,7 +373,7 @@ class MainActivity : AppCompatActivity() {
                 cmd.isEmpty() -> Toast.makeText(this, "Önce bir komut yaz.", Toast.LENGTH_SHORT).show()
                 svc == null -> Toast.makeText(this, "Önce 3. adımdan Erişilebilirlik iznini aç.", Toast.LENGTH_LONG).show()
                 else -> {
-                    syncKeyFromWebView()
+                    syncOzayFromWebView()
                     etQuickCmd.text.clear()
                     skydivePanel.visibility = View.GONE
                     svc.runExternalGoal(cmd)
@@ -403,7 +452,7 @@ class MainActivity : AppCompatActivity() {
             } else if (!Settings.canDrawOverlays(this)) {
                 Toast.makeText(this, "Önce 2. adımdan Üstte Gösterme iznini aç.", Toast.LENGTH_LONG).show()
             } else {
-                syncKeyFromWebView()
+                syncOzayFromWebView()
                 svc.toggleOverlay()
                 skydivePanel.visibility = View.GONE
             }
@@ -439,7 +488,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        syncKeyFromWebView()
+        syncOzayFromWebView()
         refreshStatus()
         startPeriodicKeySync()
         UpdateChecker.resumePendingInstallIfPermitted(this)
@@ -448,7 +497,7 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         stopPeriodicKeySync()
-        syncKeyFromWebView()
+        syncOzayFromWebView()
     }
 
     override fun onDestroy() {
@@ -493,18 +542,10 @@ class MainActivity : AppCompatActivity() {
         val bubbleOn = OzayAccessibilityService.instance?.isOverlayVisible() == true
         btnToggleBubble.text = if (bubbleOn) "✦ Yüzen Skydive Balonunu Gizle" else "✦ Yüzen Skydive Balonunu Başlat"
 
-        val alwaysVision = GeminiAgentClient.isAlwaysVision(this)
-        if (alwaysVision) {
-            badgeVision.text = "👁 Canlı SoM"
-            badgeVision.background = makeBox("#2638BDF8", "#6638BDF8", 999)
-            badgeVision.setTextColor(Color.parseColor("#8AD8FF"))
-            tvVisionSub.text = "Her adımda 720p SoM ekran + UI ağacı birlikte analiz edilir"
-        } else {
-            badgeVision.text = "👁 Canlı SoM"
-            badgeVision.background = makeBox("#2638BDF8", "#6638BDF8", 999)
-            badgeVision.setTextColor(Color.parseColor("#8AD8FF"))
-            tvVisionSub.text = "Her adımda 720p SoM ekran + UI ağacı birlikte analiz edilir"
-        }
+        badgeVision.text = "⚡ Hızlı Mod"
+        badgeVision.background = makeBox("#2638BDF8", "#6638BDF8", 999)
+        badgeVision.setTextColor(Color.parseColor("#8AD8FF"))
+        tvVisionSub.text = "Metin tabanlı hızlı JSON yönlendirici · Özay canlı veri köprüsü aktif"
 
         val ttsOn = GeminiAgentClient.isTtsEnabled(this)
         setBadge(badgeTts, ttsOn, "Açık", "Sessiz")
@@ -525,5 +566,30 @@ class MainActivity : AppCompatActivity() {
                 badgeSpeed.setTextColor(Color.parseColor("#C084FC"))
             }
         }
+    }
+
+    companion object {
+        private const val OZAY_SYNC_JS =
+            "(function(){" +
+                "var keys=['playlists','musicPlat','contacts','notes','todos','homeworks','sched','cfg'];" +
+                "var out={};" +
+                "for(var i=0;i<keys.length;i++){" +
+                    "var k=keys[i];" +
+                    "try{" +
+                        "var v=localStorage.getItem(k);" +
+                        "if(v!==null&&v!==undefined){" +
+                            "try{out[k]=JSON.parse(v);}catch(_e){out[k]=v;}" +
+                        "}" +
+                    "}catch(_e){}" +
+                "}" +
+                "if(Object.keys(out).length===0)return '';" +
+                "var s=JSON.stringify(out);" +
+                "try{" +
+                    "if(window.OzayBridge&&typeof window.OzayBridge.syncOzayContext==='function'){" +
+                        "window.OzayBridge.syncOzayContext(s);" +
+                    "}" +
+                "}catch(_e){}" +
+                "return s;" +
+            "})()"
     }
 }
