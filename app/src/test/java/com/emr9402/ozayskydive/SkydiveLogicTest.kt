@@ -162,13 +162,13 @@ class SkydiveLogicTest {
 
     @Test
     fun modelSanitizationReplacesLegacyModels() {
-        assertEquals("gemini-3.5-flash-lite", GeminiAgentClient.sanitizeModel(""))
-        assertEquals("gemini-3.5-flash-lite", GeminiAgentClient.sanitizeModel(null))
-        assertEquals("gemini-3.5-flash-lite", GeminiAgentClient.sanitizeModel("gemini-1.5-flash"))
-        assertEquals("gemini-3.5-flash-lite", GeminiAgentClient.sanitizeModel("gemini-2.0-flash-exp"))
-        assertEquals("gemini-3.5-flash-lite", GeminiAgentClient.sanitizeModel("gemini-2.5-pro"))
-        assertEquals("gemini-3.5-flash-lite", GeminiAgentClient.sanitizeModel("models/gemini-2.0-flash"))
-        assertEquals("gemini-3.5-flash-lite", GeminiAgentClient.sanitizeModel("models/gemini-2.5-flash"))
+        assertEquals("gemini-3.8-flash", GeminiAgentClient.sanitizeModel(""))
+        assertEquals("gemini-3.8-flash", GeminiAgentClient.sanitizeModel(null))
+        assertEquals("gemini-3.8-flash", GeminiAgentClient.sanitizeModel("gemini-1.5-flash"))
+        assertEquals("gemini-3.8-flash", GeminiAgentClient.sanitizeModel("gemini-2.0-flash-exp"))
+        assertEquals("gemini-3.8-flash", GeminiAgentClient.sanitizeModel("gemini-2.5-pro"))
+        assertEquals("gemini-3.8-flash", GeminiAgentClient.sanitizeModel("models/gemini-2.0-flash"))
+        assertEquals("gemini-3.8-flash", GeminiAgentClient.sanitizeModel("models/gemini-2.5-flash"))
         assertEquals("gemini-3.5-flash-lite", GeminiAgentClient.sanitizeModel("models/gemini-3.5-flash-lite"))
         assertEquals("gemini-3.5-pro", GeminiAgentClient.sanitizeModel("gemini-3.5-pro"))
     }
@@ -1063,14 +1063,14 @@ class SkydiveLogicTest {
     @Test
     fun modelChainExecutorFailsOverOn503And429With600msAndPinsWorkingModel() {
         val expectedChain = listOf(
-            "gemini-3.5-flash-lite",
             "gemini-3.8-flash",
             "gemini-helium",
             "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite"
         )
         assertEquals(expectedChain, ModelChainExecutor.MODEL_CHAIN)
-        assertEquals(expectedChain, ModelChainExecutor.buildChain("gemini-3.5-flash-lite"))
+        assertEquals(expectedChain, ModelChainExecutor.buildChain("gemini-3.8-flash"))
         assertEquals(expectedChain, ModelChainExecutor.buildChain("gemini-2.0-flash"))
         assertEquals(expectedChain, GeminiAgentClient.MODEL_CHAIN)
 
@@ -1092,9 +1092,9 @@ class SkydiveLogicTest {
                 }
                 calledStep1.add(model)
                 when (model) {
-                    "gemini-3.5-flash-lite" -> throw HttpRetryableException(503, "Overloaded")
-                    "gemini-3.8-flash" -> throw HttpRetryableException(429, "Quota exceeded")
-                    "gemini-helium" -> """{"action":"tap_id","params":{"id":4},"expected_screen":"Sohbet","progress":"yaklasiyor"}"""
+                    "gemini-3.8-flash" -> throw HttpRetryableException(503, "Overloaded")
+                    "gemini-helium" -> throw HttpRetryableException(429, "Quota exceeded")
+                    "gemini-3.6-flash" -> """{"action":"tap_id","params":{"id":4},"expected_screen":"Sohbet","progress":"yaklasiyor"}"""
                     else -> throw AssertionError("Unexpected model called: $model")
                 }
             }
@@ -1102,13 +1102,13 @@ class SkydiveLogicTest {
         assertEquals("tap_id", act1.action)
         assertEquals("Sohbet", act1.expectedScreen)
         assertEquals("yaklasiyor", act1.progress)
-        assertEquals(listOf("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium"), calledStep1)
+        assertEquals(listOf("gemini-3.8-flash", "gemini-helium", "gemini-3.6-flash"), calledStep1)
         assertEquals(listOf(600L, 600L), sleepBuckets)
-        assertEquals(listOf("gemini-3.8-flash" to 503, "gemini-helium" to 429), switches)
-        assertEquals("gemini-helium", session.currentModel)
+        assertEquals(listOf("gemini-helium" to 503, "gemini-3.6-flash" to 429), switches)
+        assertEquals("gemini-3.6-flash", session.currentModel)
         assertTrue(session.isUsingFallback)
 
-        // Step 2 must stick directly to gemini-helium
+        // Step 2 must stick directly to gemini-3.6-flash
         val calledStep2 = mutableListOf<String>()
         val act2 = ModelChainExecutor.execute(
             session = session,
@@ -1119,7 +1119,7 @@ class SkydiveLogicTest {
             }
         )
         assertEquals("done", act2.action)
-        assertEquals(listOf("gemini-helium"), calledStep2)
+        assertEquals(listOf("gemini-3.6-flash"), calledStep2)
     }
 
     @Test

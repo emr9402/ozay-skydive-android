@@ -14,7 +14,11 @@ class QuotaExceededException(message: String) : RuntimeException(message)
 object GeminiAgentClient {
     private const val PREF = "ozay_skydive_prefs"
     private const val PREF_TTS_DEFAULT_OFF_V1 = "tts_default_off_v1"
-    const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+    private const val PREF_LAST_WORKING_MODEL = "last_working_model"
+    private const val PREF_LAST_WORKING_MODEL_AT = "last_working_model_at_ms"
+    private const val PREF_MODEL_ORDER_V2 = "model_order_chain_v2"
+    const val DEFAULT_MODEL = "gemini-3.8-flash"
+    const val WORKING_MODEL_TTL_MS: Long = ModelChainExecutor.REMEMBERED_MODEL_TTL_MS
     val MODEL_CHAIN: List<String> = ModelChainExecutor.MODEL_CHAIN
     internal var apiBaseUrl: String = "https://generativelanguage.googleapis.com/v1beta/models"
     private val LEGACY_MODEL_REGEX = Regex("^(models/)?gemini-(1\\.5|2\\.0|2\\.5)\\b", RegexOption.IGNORE_CASE)
@@ -47,8 +51,8 @@ object GeminiAgentClient {
         "  - type_text: {\"text\": \"...\", \"clear_first\": false|true, \"submit\": true|false} — Ekranda zaten açık/odaklı arama çubuğu veya metin kutusu varsa doğrudan yazar.\n" +
         "  - clear_text: {\"id\": 12} (id opsiyonel)\n" +
         "  - press_enter: {}\n" +
-        "  - swipe: {\"direction\": \"up\"|\"down\"|\"left\"|\"right\"} veya {\"x1\":500,\"y1\":800,\"x2\":500,\"y2\":200}\n" +
-        "  - scroll_and_find: {\"text\": \"...\", \"direction\": \"up\"|\"down\"}\n" +
+        "  - swipe: {\"direction\": \"up\"|\"down\"|\"left\"|\"right\"} veya listeyi aşağı kaydırmak için {\"x1\":500,\"y1\":780,\"x2\":500,\"y2\":250} (veya \"direction\": \"up\")\n" +
+        "  - scroll_and_find: {\"text\": \"...\", \"direction\": \"down\"|\"up\"} — Kaydırılabilir ekranda (scrollable: true) listeyi aşağı (\"down\", parmak %78 -> %25) veya yukarı (\"up\", parmak %25 -> %78) en fazla 6 kaydırma yaparak arar; öğe görününce durup doğrudan tıklar, liste sonu veya 6 kaydırmada bulunamazsa bildirir.\n" +
         "  - wait: {\"duration_ms\": 1000}\n" +
         "• Sistem Navigasyonu:\n" +
         "  - back, home, recents, notifications, quick_settings, lock_screen\n" +
@@ -90,13 +94,14 @@ object GeminiAgentClient {
         "11) Çalışırken Canlı Yönlendirme (Mid-Task Steering): Prompt içinde 'Kullanıcının Canlı Yönlendirmeleri' varsa kullanıcı görev çalışırken araya girip yön değiştirmiştir; görevi sıfırlamadan EN SON yönlendirmeyi birincil hedef kabul edip plan listesini anında güncelle.\n" +
         "12) Konum Analizi (Zorunlu): Her adımda 'thought' alanında önce 'Şu an hangi uygulamanın hangi ekranındayım ve hedefe gitmek için neye basmalıyım?' sorusunu yanıtla; prompttaki 'Şu anki uygulama: <Ad> (<paket>)' bilgisini mutlaka dikkate al.\n" +
         "13) Aynı Ekrandaki İşlemler: Kullanıcı 'bu ekrandaki şuna bas / bunu sil / buradaki...' dediyse ASLA back veya open_app kullanma; doğrudan mevcut ekrandaki öğeye tap_id, long_press_id veya tap_xy uygula.\n" +
-        "14) Bulamazsa Önce Uygulama İçi Arama: Aranan kişi, sohbet, ayar veya içerik ekranda görünmüyorsa (veya 1 kez back ile uygulamanın ana ekranına dönülünce de yoksa), sonsuz kaydırmak ya da tekrar back'e basmak yerine o uygulamadaki arama çubuğuna / büyüteç ikonuna tap_and_type ile aranan ifadeyi yaz, bir sonraki adımda çıkan sonucu görüp tıkla.\n" +
-        "15) Çık-Gir Döngüsü Engeli: Zaten hedef uygulama içindeyken aynı paketi tekrar open_app ile açma (aktif ön plan uygulamasına yapılan open_app engellenir; mevcut ekranda devam et) ve üst üste back basıp ana ekrana (launcher) düşme; kullanıcı başka bir uygulama istemedikçe aktif uygulamadan çıkma.\n" +
+        "14) Bulamazsa Önce Kaydırarak Ara, Sonra Uygulama İçi Arama: Aranan kişi, sohbet, ayar veya içerik ekranda görünmüyorsa önce kaydırılabilir ekranda (scrollable: true) scroll_and_find / swipe (%78 -> %25, en fazla 6 kaydırma) ile ara; liste sonuna ulaşılır veya 6 kaydırmada bulunamazsa uygulama içi arama çubuğuna / büyüteç ikonuna tap_and_type ile yazıp bul, bir sonraki adımda çıkan sonucu görüp tıkla.\n" +
+        "15) Çık-Gir Döngüsü ve Home Engeli: Zaten hedef uygulama içindeyken aynı paketi tekrar open_app ile açma (aktif ön plan uygulamasına yapılan open_app engellenir; mevcut ekranda devam et). 'home' aksiyonu kullanıcı açıkça 'ana ekrana dön / uygulamadan çık / kapat' demedikçe engellenir; uygulamanın ana ekranında 'back' basılmaz ve kullanıcı başka bir uygulama istemedikçe aktif uygulamadan çıkma.\n" +
         "16) Popup / Reklam / İzin / Klavye Engeli Kurtarma: Beklenmedik reklam, çerez penceresi veya tanıtım kartı çıkarsa önce 'Kapat/Atla/Şimdi değil/✕' düğmesine tap_id ile bas; izin diyalogu hedef için zorunlu değilse reddet, zorunluysa confirm_required=true veya ask_user ile sor; klavye hedef butonu kapatıyorsa gizle veya yukarı kaydır.\n" +
         "17) Kademeli Krizden Çıkma (Loop Breaker): Tıklama ekranı değiştirmediyse aynı yeri ASLA tekrar tıklama. Katman 1: etkileşim yöntemini değiştir (tap_id <-> tap_xy, type_text -> tap_and_type). Katman 2: strateji değiştir (uygulama içi arama tap_and_type, scroll_and_find, search_in_app veya sistem intent'i). Katman 3: hala ilerleme yoksa ask_user ile kullanıcıya devret.\n" +
         "18) Beklenen vs Gerçek Ekran Doğrulaması (Self-Verification): Her aksiyon için 'expected_screen' ve 'progress' (yaklasiyor|ayni|uzaklasti|tamamlandi) doldur. Sonraki turda önceki 'expected_screen' ile gerçek ekranı (actual_screen) karşılaştır; yanlış ekrana düştüysen uygulamadan çık-gir yapmadan uygulama içinden toparla.\n" +
         "19) Çözülemeyen Engel Devri (Takeover Handoff): CAPTCHA, şifre/parola, OTP/2FA/PIN, boş FLAG_SECURE ekranı veya belirsiz kişi/seçim çıkarsa ASLA rastgele tıklama veya tahmin yapma; ask_user ile kontrolü kullanıcıya devret ve kullanıcı tamamlayınca aynı görevden devam et.\n" +
-        "20) Evrensel Play Store / AppGallery Kategori Navigasyonu: Aktif uygulamanın kategorisine ve Ekosistem Notu'na göre hareket et: (a) Sipariş, yemek, market ve e-ticaret (Yemeksepeti, Getir, Trendyol, Hepsiburada, Migros, Amazon vb.): adres çubuğu, arama, sepet ve filtreyi kullan; sipariş/ödeme onayında ASLA kullanıcı onayı (confirm_required=true) olmadan basma. (b) Sosyal medya (Instagram, TikTok, X, Snapchat, Threads, Facebook, Reddit, Pinterest, YouTube, LinkedIn vb.): alt/üst navigasyon, Keşfet/Arama büyüteci, DM, paylaşım ve profil üzerinden ilerle. (c) Mesajlaşma ve iletişim (WhatsApp, Telegram, Discord, Messenger, Signal, SMS, E-posta, Telefon): sohbet listesi, üst arama çubuğu ve sohbet içi yazma/ekleme/gönderme akışını kullan; ana sohbet listesinde back basma. (d) Diğer tüm Play Store uygulamaları (banka/finans, ulaşım/harita, müzik/video, eğitim/e-Okul/EBA, araçlar, oyunlar, sistem ayarları): mevcut ekranın UI ağacı ve görsel yapısından anlık ekran rolünü çıkar, kaydırmak yerine varsa uygulama içi arama/menü (büyüteç, ☰, ⋮, alt sekmeler) ile hedefe en kısa yoldan git."
+        "20) Evrensel Play Store / AppGallery Kategori Navigasyonu: Aktif uygulamanın kategorisine ve Ekosistem Notu'na göre hareket et: (a) Sipariş, yemek, market ve e-ticaret (Yemeksepeti, Getir, Trendyol, Hepsiburada, Migros, Amazon vb.): adres çubuğu, arama, sepet ve filtreyi kullan; sipariş/ödeme onayında ASLA kullanıcı onayı (confirm_required=true) olmadan basma. (b) Sosyal medya (Instagram, TikTok, X, Snapchat, Threads, Facebook, Reddit, Pinterest, YouTube, LinkedIn vb.): alt/üst navigasyon, Keşfet/Arama büyüteci, DM, paylaşım ve profil üzerinden ilerle. (c) Mesajlaşma ve iletişim (WhatsApp, Telegram, Discord, Messenger, Signal, SMS, E-posta, Telefon): sohbet listesi, üst arama çubuğu ve sohbet içi yazma/ekleme/gönderme akışını kullan; ana sohbet listesinde back basma. (d) Diğer tüm Play Store uygulamaları (banka/finans, ulaşım/harita, müzik/video, eğitim/e-Okul/EBA, araçlar, oyunlar, sistem ayarları): mevcut ekranın UI ağacı ve görsel yapısından anlık ekran rolünü çıkar, kaydırmak yerine varsa uygulama içi arama/menü (büyüteç, ☰, ⋮, alt sekmeler) ile hedefe en kısa yoldan git.\n" +
+        "21) Akıllı Kaydırarak Bulma (Scroll-to-Find): WhatsApp sohbet listesi veya herhangi bir kaydırılabilir ekranda (scrollable: true) aranan kişi, sohbet, ürün, ayar veya buton görünmüyorsa ASLA uygulamadan çıkma veya 'back' basma; ekranı aşağı kaydırarak (swipe %78 -> %25, en fazla 6 kaydırma) her kaydırmadan sonra yeni ekranı kontrol edip aranan öğeyi bul. Öğe ekranda göründüğü an kaydırmayı durdur ve doğrudan üzerine tıkla. Kaydırma listenin sonuna ulaşırsa (ekran içeriği değişmezse) veya 6 kaydırmada bulunamazsa o zaman uygulamanın arama çubuğuna tap_and_type ile yazıp bul."
 
     fun sanitizeModel(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
@@ -141,6 +146,9 @@ object GeminiAgentClient {
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
             .putString("api_key", key)
             .putString("model", sanitizeModel(model))
+            .putBoolean(PREF_MODEL_ORDER_V2, true)
+            .remove(PREF_LAST_WORKING_MODEL)
+            .remove(PREF_LAST_WORKING_MODEL_AT)
             .apply()
         return true
     }
@@ -148,12 +156,57 @@ object GeminiAgentClient {
     fun getApiKey(ctx: Context): String =
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("api_key", "") ?: ""
 
-    fun getModel(ctx: Context): String =
-        sanitizeModel(ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("model", DEFAULT_MODEL))
+    fun getModel(ctx: Context): String {
+        val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        var stored = sp.getString("model", null)
+        if (!sp.getBoolean(PREF_MODEL_ORDER_V2, false)) {
+            val trimmed = stored?.trim().orEmpty()
+            val stripped = if (trimmed.startsWith("models/", ignoreCase = true)) {
+                trimmed.substring(7).trim()
+            } else {
+                trimmed
+            }
+            val editor = sp.edit().putBoolean(PREF_MODEL_ORDER_V2, true)
+            if (stripped.isEmpty() || stripped.equals("gemini-3.5-flash-lite", ignoreCase = true)) {
+                stored = DEFAULT_MODEL
+                editor.putString("model", DEFAULT_MODEL)
+            }
+            editor.apply()
+        }
+        return sanitizeModel(stored ?: DEFAULT_MODEL)
+    }
 
     fun setModel(ctx: Context, model: String?) {
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
             .putString("model", sanitizeModel(model))
+            .putBoolean(PREF_MODEL_ORDER_V2, true)
+            .remove(PREF_LAST_WORKING_MODEL)
+            .remove(PREF_LAST_WORKING_MODEL_AT)
+            .apply()
+    }
+
+    fun recordWorkingModel(ctx: Context, model: String, nowMs: Long = System.currentTimeMillis()) {
+        val raw = model.trim()
+        if (raw.isEmpty() || LEGACY_MODEL_REGEX.containsMatchIn(raw) || nowMs <= 0L) return
+        val cleaned = sanitizeModel(raw)
+        if (cleaned.isBlank()) return
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString(PREF_LAST_WORKING_MODEL, cleaned)
+            .putLong(PREF_LAST_WORKING_MODEL_AT, nowMs)
+            .apply()
+    }
+
+    fun getRememberedWorkingModel(ctx: Context, nowMs: Long = System.currentTimeMillis()): String? {
+        val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val saved = sp.getString(PREF_LAST_WORKING_MODEL, null)
+        val savedAt = sp.getLong(PREF_LAST_WORKING_MODEL_AT, 0L)
+        return ModelChainExecutor.resolveRememberedModel(saved, savedAt, nowMs, WORKING_MODEL_TTL_MS)
+    }
+
+    fun clearRememberedWorkingModel(ctx: Context) {
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .remove(PREF_LAST_WORKING_MODEL)
+            .remove(PREF_LAST_WORKING_MODEL_AT)
             .apply()
     }
 
@@ -208,7 +261,12 @@ object GeminiAgentClient {
     }
 
     fun createModelChainSession(ctx: Context): ModelChainSession =
-        ModelChainSession(ModelChainExecutor.buildChain(getModel(ctx)))
+        ModelChainSession(
+            ModelChainExecutor.buildChain(
+                preferredModel = getModel(ctx),
+                rememberedModel = getRememberedWorkingModel(ctx)
+            )
+        )
 
     private fun buildUserPrompt(
         goal: String,
@@ -231,7 +289,10 @@ object GeminiAgentClient {
         extraWarning: String?,
         jsonCorrectionHint: String?,
         deviceEcosystem: DeviceEcosystem = AppEcosystemKnowledge.detectCurrentDeviceEcosystem(),
-        activeAppCategory: AppCategory = AppCategory.GENERAL
+        activeAppCategory: AppCategory = AppCategory.GENERAL,
+        isScrollableScreen: Boolean = false,
+        isAppHomeScreen: Boolean = false,
+        sessionTargetPackage: String = ""
     ): String = buildString {
         append("Kullanıcının Tam Komutu: ").append(goal)
         if (customInstructions.isNotBlank()) {
@@ -256,6 +317,16 @@ object GeminiAgentClient {
         append("\nKategori Rehberi: ").append(activeAppCategory.navigationHint)
         append("\nEkosistem Notu: ").append(deviceEcosystem.navigationTip)
         append("\nEkran: ").append(screenInfo)
+        if (isScrollableScreen) {
+            append("\nBu ekran kaydırılabilir (scrollable: true)")
+        }
+        if (isAppHomeScreen) {
+            append("\nEkran Rolü: Uygulama Ana Ekranı (back basma; aşağı kaydır veya arama çubuğunu kullan)")
+        }
+        if (sessionTargetPackage.isNotBlank()) {
+            append("\nKilitli Hedef Uygulama: ").append(sessionTargetPackage)
+                .append(" (kullanıcı istemedikçe çıkma / home basma)")
+        }
         append("\nMevcut Plan (plan):")
         if (currentPlan.isEmpty()) {
             append(" Henüz oluşturulmadı — ilk adımda plan oluştur.")
@@ -425,7 +496,10 @@ object GeminiAgentClient {
         onModelSwitch: ((nextModel: String, statusCode: Int?) -> Unit)? = null,
         onRetryStatus: ((String) -> Unit)? = null,
         deviceEcosystem: DeviceEcosystem = AppEcosystemKnowledge.detectCurrentDeviceEcosystem(),
-        activeAppCategory: AppCategory = AppCategory.GENERAL
+        activeAppCategory: AppCategory = AppCategory.GENERAL,
+        isScrollableScreen: Boolean = false,
+        isAppHomeScreen: Boolean = false,
+        sessionTargetPackage: String = ""
     ): AgentAction {
         require(apiKey.isNotEmpty()) { "API anahtarı bulunamadı. Özay sohbetine giriş yap." }
         val base = apiBaseUrl.trimEnd('/')
@@ -461,7 +535,10 @@ object GeminiAgentClient {
                     extraWarning = extraWarning,
                     jsonCorrectionHint = jsonCorrectionHint,
                     deviceEcosystem = deviceEcosystem,
-                    activeAppCategory = activeAppCategory
+                    activeAppCategory = activeAppCategory,
+                    isScrollableScreen = isScrollableScreen,
+                    isAppHomeScreen = isAppHomeScreen,
+                    sessionTargetPackage = sessionTargetPackage
                 )
                 performGeminiHttpPost(endpoint, prompt, screenshotBase64)
             },
@@ -494,9 +571,13 @@ object GeminiAgentClient {
         onModelSwitch: ((nextModel: String, statusCode: Int?) -> Unit)? = null,
         onRetryStatus: ((String) -> Unit)? = null,
         deviceEcosystem: DeviceEcosystem = AppEcosystemKnowledge.detectCurrentDeviceEcosystem(),
-        activeAppCategory: AppCategory = AppCategory.GENERAL
+        activeAppCategory: AppCategory = AppCategory.GENERAL,
+        isScrollableScreen: Boolean = false,
+        isAppHomeScreen: Boolean = false,
+        sessionTargetPackage: String = ""
     ): AgentAction {
-        return requestNextActionWithApiKey(
+        val activeSession = modelSession ?: createModelChainSession(ctx)
+        val result = requestNextActionWithApiKey(
             apiKey = getApiKey(ctx),
             goal = goal,
             step = step,
@@ -517,12 +598,17 @@ object GeminiAgentClient {
             secureScreenWarning = secureScreenWarning,
             recoveryHint = recoveryHint,
             extraWarning = extraWarning,
-            modelSession = modelSession ?: createModelChainSession(ctx),
+            modelSession = activeSession,
             shouldAbort = shouldAbort,
             onModelSwitch = onModelSwitch,
             onRetryStatus = onRetryStatus,
             deviceEcosystem = deviceEcosystem,
-            activeAppCategory = activeAppCategory
+            activeAppCategory = activeAppCategory,
+            isScrollableScreen = isScrollableScreen,
+            isAppHomeScreen = isAppHomeScreen,
+            sessionTargetPackage = sessionTargetPackage
         )
+        recordWorkingModel(ctx, activeSession.currentModel)
+        return result
     }
 }

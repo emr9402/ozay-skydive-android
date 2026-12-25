@@ -1349,6 +1349,67 @@ class AppNavigationGuard {
             "uygulamadan cik", "uygulamayi kapat", "cikis yap"
         )
 
+        private val EXPLICIT_LAUNCHER_RETURN_PHRASES = listOf(
+            "ana ekrana don",
+            "ana sayfaya don",
+            "ana sayfaya git",
+            "uygulamadan cik",
+            "uygulamayi kapat",
+            "uygulamadan cikis",
+            "cikis yap",
+            "eve don"
+        )
+
+        private val EXACT_LAUNCHER_RETURN_COMMANDS = setOf("ana ekran", "kapat", "cik", "home")
+
+        private val IGNORED_APP_NAMES = setOf(
+            "ana ekran", "ekran", "bilinmiyor", "home", "launcher"
+        )
+
+        private val APP_CONTEXT_TOKENS = setOf(
+            "uygulama", "uygulamasi", "uygulamasini", "uygulamasina", "uygulamasindan",
+            "ac", "gir", "gec", "baslat", "app"
+        )
+
+        private val AMBIGUOUS_APP_NAMES = setOf(
+            "ara", "not", "git", "mesaj", "dosya", "ayar", "kamera", "getir",
+            "mesajlar", "ayarlar", "telefon", "rehber", "galeri", "haritalar", "dosyalarim"
+        )
+
+        private val EXTRA_DISTINCT_APP_NAMES = listOf(
+            "instagram", "whatsapp", "youtube", "tiktok", "telegram", "chrome",
+            "spotify", "trendyol", "yemeksepeti", "getir", "hepsiburada", "migros",
+            "gmail", "discord", "snapchat", "linkedin", "reddit", "pinterest",
+            "facebook", "maps", "haritalar", "ayarlar", "mesajlar", "galeri",
+            "dosyalarim", "telefon", "rehber", "play store"
+        )
+
+        private val BOTTOM_TAB_RES_ID_HINTS = listOf(
+            "tab", "bottom_nav", "navigation_", "nav_", "menuitem"
+        )
+
+        private val BOTTOM_TAB_LABELS = setOf(
+            "sohbet", "sohbetler", "chats", "durum", "guncellemeler", "updates",
+            "topluluk", "topluluklar", "communities", "aramalar", "calls",
+            "ana sayfa", "home", "kesfet", "explore", "search", "reels",
+            "profil", "profile", "sepet", "sepetim", "cart", "kategoriler",
+            "categories", "favoriler", "favorilerim", "siparisler", "siparislerim",
+            "akis", "feed", "abonelikler", "kitaplik", "bildirimler", "gelen kutusu"
+        )
+
+        private val CHAT_COMPOSE_RES_ID_HINTS = listOf(
+            "entry", "compose", "comment_edit", "message_input", "chat_input"
+        )
+
+        private val NAV_UP_HINTS = listOf("back", "geri", "navigate up", "yukari git")
+
+        private val MAIN_LIST_RES_ID_HINTS = listOf(
+            "conversations_row", "conversation_list", "main_list", "feed_list"
+        )
+
+        private val TURKISH_SUFFIX_PATTERN =
+            "(?:a|e|i|u|da|de|ta|te|dan|den|tan|ten|ya|ye|yi|yu|nin|nun|in|un)?"
+
         fun isLauncherPackage(pkg: String, defaultLauncherPkg: String? = null): Boolean {
             val lower = pkg.trim().lowercase(Locale.ROOT)
             if (lower.isEmpty() || lower == "bilinmiyor") return false
@@ -1399,6 +1460,170 @@ class AppNavigationGuard {
             return EXPLICIT_BACK_OR_EXIT_PHRASES.any { folded.contains(it) }
         }
 
+        fun isLauncherReturnAllowedByGoal(goal: String): Boolean {
+            val folded = TurkishText.foldTrWords(goal)
+            if (folded.isEmpty()) return false
+            if (folded in EXACT_LAUNCHER_RETURN_COMMANDS) return true
+            val padded = " $folded "
+            return EXPLICIT_LAUNCHER_RETURN_PHRASES.any { padded.contains(" $it ") }
+        }
+
+        fun goalMentionsOtherApp(
+            goal: String,
+            currentPkg: String,
+            currentAppName: String,
+            candidateAppNames: Collection<String> = emptyList()
+        ): Boolean {
+            val foldedGoal = TurkishText.foldTrWords(goal)
+            if (foldedGoal.isEmpty()) return false
+            val goalTokens = foldedGoal.split(" ").filter { it.isNotEmpty() }
+            val paddedGoal = " $foldedGoal "
+
+            val currentPkgLower = currentPkg.trim().lowercase(Locale.ROOT)
+            val currentNames = buildSet {
+                val foldedName = TurkishText.foldTrWords(currentAppName)
+                if (foldedName.isNotEmpty()) add(foldedName)
+                KNOWN_PACKAGE_LABELS[currentPkgLower]?.let {
+                    val known = TurkishText.foldTrWords(it)
+                    if (known.isNotEmpty()) add(known)
+                }
+            }
+
+            fun isCurrentApp(candidate: String): Boolean {
+                if (candidate in currentNames) return true
+                return currentNames.any { cur ->
+                    candidate.length >= 4 && cur.contains(candidate)
+                }
+            }
+
+            fun hasNearbyAppContext(tokenIndex: Int): Boolean {
+                val start = (tokenIndex - 2).coerceAtLeast(0)
+                val end = (tokenIndex + 2).coerceAtMost(goalTokens.lastIndex)
+                for (j in start..end) {
+                    if (j != tokenIndex && goalTokens[j] in APP_CONTEXT_TOKENS) return true
+                }
+                return false
+            }
+
+            val pool = LinkedHashSet<String>()
+            for (raw in candidateAppNames) {
+                val folded = TurkishText.foldTrWords(raw)
+                if (folded.isNotEmpty()) pool.add(folded)
+            }
+            for (raw in KNOWN_PACKAGE_LABELS.values) {
+                val folded = TurkishText.foldTrWords(raw)
+                if (folded.isNotEmpty()) pool.add(folded)
+            }
+            pool.addAll(EXTRA_DISTINCT_APP_NAMES)
+
+            for (cand in pool) {
+                if (cand in IGNORED_APP_NAMES || isCurrentApp(cand)) continue
+
+                if (cand == "x") {
+                    if (currentPkgLower != "com.twitter.android") {
+                        for (i in goalTokens.indices) {
+                            if (goalTokens[i] == "x" && hasNearbyAppContext(i)) return true
+                        }
+                    }
+                    continue
+                }
+
+                if (cand in AMBIGUOUS_APP_NAMES) {
+                    for (i in goalTokens.indices) {
+                        if (goalTokens[i] == cand && hasNearbyAppContext(i)) return true
+                    }
+                    continue
+                }
+
+                if (cand.length < 4) continue
+
+                if (paddedGoal.contains(" $cand ")) {
+                    return true
+                }
+
+                // Allow Turkish case suffixes on single-token distinct names (skip verbs like "getir")
+                if (!cand.contains(' ') && cand.length >= 6 && cand != "google") {
+                    val inflectedRegex = Regex("(?<![a-z0-9])${Regex.escape(cand)}$TURKISH_SUFFIX_PATTERN(?![a-z0-9])")
+                    if (inflectedRegex.containsMatchIn(foldedGoal)) {
+                        return true
+                    }
+                }
+            }
+
+            return false
+        }
+
+        fun isLikelyAppHomeScreen(
+            activePkg: String,
+            nodes: List<SomNode>,
+            passiveTexts: List<String>,
+            screenHeight: Int
+        ): Boolean {
+            val pkg = activePkg.trim().lowercase(Locale.ROOT)
+            if (pkg.isEmpty() || pkg == "bilinmiyor" || isLauncherPackage(pkg)) return false
+
+            val hasComposeBox = nodes.any { n ->
+                val resLower = n.resId.lowercase(Locale.ROOT)
+                CHAT_COMPOSE_RES_ID_HINTS.any { resLower.contains(it) }
+            }
+            if (hasComposeBox) return false
+
+            val distinctBottomTabs = HashSet<String>()
+            for (n in nodes) {
+                if (!n.clickable && !n.checkable) continue
+                val isBottom = if (screenHeight > 0) {
+                    n.centerY >= (screenHeight * 0.85f).toInt() || n.bottom >= (screenHeight * 0.90f).toInt()
+                } else {
+                    n.normY >= 850
+                }
+                if (!isBottom) continue
+                val resLower = n.resId.lowercase(Locale.ROOT)
+                val lblFolded = TurkishText.foldTrWords(n.label)
+                val hasTabResId = BOTTOM_TAB_RES_ID_HINTS.any { resLower.contains(it) }
+                val hasTabLabel = lblFolded.isNotEmpty() && lblFolded.length <= 24 && (
+                    lblFolded in BOTTOM_TAB_LABELS ||
+                        (lblFolded.split(" ").size <= 2 && BOTTOM_TAB_LABELS.any { lblFolded.startsWith("$it ") })
+                    )
+                if (hasTabResId || hasTabLabel) {
+                    val bucketKey = if (n.normX > 0 || n.centerX > 0) "x${n.normX / 80}" else "${n.resId}:$lblFolded"
+                    distinctBottomTabs.add(bucketKey)
+                }
+            }
+            if (distinctBottomTabs.size >= 2) return true
+
+            val hasTopLeftBackArrow = nodes.any { n ->
+                if (n.normX > 160 || n.normY > 140) return@any false
+                val resLower = n.resId.lowercase(Locale.ROOT)
+                val lblFolded = TurkishText.foldTrWords(n.label)
+                NAV_UP_HINTS.any { hint -> resLower.contains(hint) || lblFolded.contains(hint) }
+            }
+            if (hasTopLeftBackArrow) return false
+
+            val hasMainListRow = nodes.any { n ->
+                val resLower = n.resId.lowercase(Locale.ROOT)
+                MAIN_LIST_RES_ID_HINTS.any { resLower.contains(it) }
+            }
+            if (hasMainListRow) return true
+
+            val hasFab = nodes.any { n ->
+                n.clickable && n.normY >= 700 && n.resId.lowercase(Locale.ROOT).contains("fab")
+            }
+            if (hasFab) {
+                val hasSearchOrMetaAi = nodes.any { n ->
+                    val lblFolded = TurkishText.foldTrWords(n.label)
+                    val resLower = n.resId.lowercase(Locale.ROOT)
+                    lblFolded == "ara" || lblFolded == "search" || lblFolded.contains("meta ai") ||
+                        SEARCH_RES_ID_HINTS.any { resLower.contains(it) }
+                } || passiveTexts.any { t ->
+                    val lblFolded = TurkishText.foldTrWords(t)
+                    lblFolded == "ara" || lblFolded.contains("meta ai")
+                }
+                if (hasSearchOrMetaAi) return true
+            }
+
+            return false
+        }
+
         private fun matchesActiveAppName(requestedApp: String, activeAppName: String): Boolean {
             val req = TurkishText.foldTrWords(requestedApp)
             val act = TurkishText.foldTrWords(activeAppName)
@@ -1406,6 +1631,9 @@ class AppNavigationGuard {
             return req == act || (req.length >= 4 && (act.contains(req) || req.contains(act)))
         }
     }
+
+    var sessionTargetPackage: String? = null
+        private set
 
     private var currentPkg: String = ""
     private var currentUiHash: String = ""
@@ -1417,6 +1645,56 @@ class AppNavigationGuard {
     private val backCausedLauncherExitPkgs = HashSet<String>()
     private var lastExitedPkgToLauncher: String? = null
     private val openAppCountByKey = HashMap<String, Int>()
+
+    fun lockSessionTargetPackage(pkg: String?, defaultLauncherPkg: String? = null) {
+        val norm = pkg?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (norm.isEmpty() || norm == "bilinmiyor" || isLauncherPackage(norm, defaultLauncherPkg)) {
+            return
+        }
+        sessionTargetPackage = norm
+    }
+
+    fun clearSessionTargetPackage() {
+        sessionTargetPackage = null
+    }
+
+    fun isLauncherReturnAllowedByGoal(goal: String): Boolean =
+        Companion.isLauncherReturnAllowedByGoal(goal)
+
+    fun goalMentionsOtherApp(
+        goal: String,
+        currentPkg: String,
+        currentAppName: String,
+        candidateAppNames: Collection<String> = emptyList()
+    ): Boolean = Companion.goalMentionsOtherApp(goal, currentPkg, currentAppName, candidateAppNames)
+
+    fun evaluateHome(
+        goal: String,
+        activePkg: String,
+        defaultLauncherPkg: String? = null
+    ): NavDecision {
+        if (isLauncherReturnAllowedByGoal(goal)) {
+            return NavDecision(allowed = true)
+        }
+        val currentDisplayPkg = activePkg.ifBlank { sessionTargetPackage.orEmpty() }
+        return NavDecision(
+            allowed = false,
+            warningForPrompt = "UYARI: Kullanıcı açıkça ana ekrana dönmeni veya uygulamadan çıkmanı istemedi. 'home' aksiyonu engellendi; mevcut uygulama ($currentDisplayPkg) içinde devam et.",
+            logNote = "izinsiz home engellendi"
+        )
+    }
+
+    fun shouldRecoverSessionAppFromLauncher(
+        activePkg: String,
+        goal: String,
+        defaultLauncherPkg: String? = null
+    ): String? {
+        val locked = sessionTargetPackage ?: return null
+        if (isLauncherPackage(activePkg, defaultLauncherPkg) && !isLauncherReturnAllowedByGoal(goal)) {
+            return locked
+        }
+        return null
+    }
 
     fun observeScreen(activePkg: String, uiHash: String, defaultLauncherPkg: String? = null) {
         val pkg = activePkg.trim().lowercase(Locale.ROOT)
@@ -1447,7 +1725,8 @@ class AppNavigationGuard {
         activePkg: String,
         activeAppName: String,
         hasInAppSearch: Boolean,
-        defaultLauncherPkg: String? = null
+        defaultLauncherPkg: String? = null,
+        isAppHomeScreen: Boolean = false
     ): NavDecision {
         if (goalExplicitlyWantsBackOrExit(goal)) {
             return NavDecision(allowed = true)
@@ -1468,6 +1747,14 @@ class AppNavigationGuard {
                 allowed = false,
                 warningForPrompt = "UYARI: Kullanıcı bu ekrandaki öğe üzerinde işlem istedi. ASLA back veya open_app kullanma; doğrudan mevcut ekrandaki öğeye tap_id, long_press_id veya tap_xy uygula!",
                 logNote = "aynı ekran görevinde back engellendi"
+            )
+        }
+
+        if (isAppHomeScreen) {
+            return NavDecision(
+                allowed = false,
+                warningForPrompt = "Zaten uygulamanın ana ekranındasın, back basma; aşağı kaydır veya arama çubuğunu kullan",
+                logNote = "$pkg ana ekranında back engellendi"
             )
         }
 
@@ -1630,32 +1917,46 @@ class ModelChainSession(
 
 object ModelChainExecutor {
     val MODEL_CHAIN: List<String> = listOf(
-        "gemini-3.5-flash-lite",
         "gemini-3.8-flash",
         "gemini-helium",
         "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite"
     )
     val RETRYABLE_HTTP_CODES: Set<Int> = setOf(429, 500, 502, 503, 504)
     const val SWITCH_DELAY_MS: Long = 600L
+    const val REMEMBERED_MODEL_TTL_MS: Long = 30L * 60L * 1000L
 
     fun isRetryableHttpCode(code: Int): Boolean = code in RETRYABLE_HTTP_CODES
 
     private val LEGACY_REGEX = Regex("^(models/)?gemini-(1\\.5|2\\.0|2\\.5)\\b", RegexOption.IGNORE_CASE)
 
-    fun buildChain(preferredModel: String? = null): List<String> {
-        val result = LinkedHashSet<String>()
-        val raw = preferredModel?.trim().orEmpty()
-        if (raw.isNotEmpty() && !LEGACY_REGEX.containsMatchIn(raw)) {
-            val cleaned = if (raw.startsWith("models/", ignoreCase = true)) {
-                raw.substring(7).trim()
-            } else {
-                raw
-            }
-            if (cleaned.isNotEmpty() && !LEGACY_REGEX.containsMatchIn(cleaned)) {
-                result.add(cleaned)
-            }
+    private fun cleanNonLegacyModel(model: String?): String? {
+        val raw = model?.trim().orEmpty()
+        if (raw.isEmpty() || LEGACY_REGEX.containsMatchIn(raw)) return null
+        val cleaned = if (raw.startsWith("models/", ignoreCase = true)) {
+            raw.substring(7).trim()
+        } else {
+            raw
         }
+        return if (cleaned.isNotEmpty() && !LEGACY_REGEX.containsMatchIn(cleaned)) cleaned else null
+    }
+
+    fun resolveRememberedModel(
+        savedModel: String?,
+        savedAtMs: Long,
+        nowMs: Long,
+        ttlMs: Long = REMEMBERED_MODEL_TTL_MS
+    ): String? {
+        if (savedAtMs <= 0L || nowMs < savedAtMs || ttlMs <= 0L) return null
+        if ((nowMs - savedAtMs) >= ttlMs) return null
+        return cleanNonLegacyModel(savedModel)
+    }
+
+    fun buildChain(preferredModel: String? = null, rememberedModel: String? = null): List<String> {
+        val result = LinkedHashSet<String>()
+        cleanNonLegacyModel(rememberedModel)?.let { result.add(it) }
+        cleanNonLegacyModel(preferredModel)?.let { result.add(it) }
         result.addAll(MODEL_CHAIN)
         return result.toList()
     }

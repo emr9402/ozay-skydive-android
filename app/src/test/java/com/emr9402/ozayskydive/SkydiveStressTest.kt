@@ -151,10 +151,10 @@ class SkydiveStressTest {
     fun realHttpChain503Then429Then500Then200FailoverAndStickyModel() {
         val (server, recorded) = startMockGeminiServer { model, _, _ ->
             when (model) {
-                "gemini-3.5-flash-lite" -> 503 to """{"error":{"code":503,"message":"Model overloaded"}}"""
-                "gemini-3.8-flash" -> 429 to """{"error":{"code":429,"message":"Rate limit reached"}}"""
-                "gemini-helium" -> 500 to """{"error":{"code":500,"message":"Internal fault"}}"""
-                "gemini-3.6-flash" -> 200 to wrapCandidateText(
+                "gemini-3.8-flash" -> 503 to """{"error":{"code":503,"message":"Model overloaded"}}"""
+                "gemini-helium" -> 429 to """{"error":{"code":429,"message":"Rate limit reached"}}"""
+                "gemini-3.6-flash" -> 500 to """{"error":{"code":500,"message":"Internal fault"}}"""
+                "gemini-3.5-flash-lite" -> 200 to wrapCandidateText(
                     """{"plan":["Sohbete gir","Ekran görüntüsü al"],"thought":"Hedef bulundu","expected_screen":"Sohbet","progress":"yaklasiyor","step_label":"Sohbete dokun","action":"tap_id","params":{"id":11}}"""
                 )
                 else -> 500 to """{"error":{"message":"Unexpected model $model"}}"""
@@ -202,19 +202,19 @@ class SkydiveStressTest {
             assertEquals(11, act1.id)
             assertEquals("Sohbet", act1.expectedScreen)
             assertEquals("yaklasiyor", act1.progress)
-            assertEquals("gemini-3.6-flash", session.currentModel)
+            assertEquals("gemini-3.5-flash-lite", session.currentModel)
             assertTrue(session.isUsingFallback)
             assertEquals(
-                listOf("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium", "gemini-3.6-flash"),
+                listOf("gemini-3.8-flash", "gemini-helium", "gemini-3.6-flash", "gemini-3.5-flash-lite"),
                 recorded.map { it.first }
             )
             assertEquals(
-                listOf("gemini-3.8-flash" to 503, "gemini-helium" to 429, "gemini-3.6-flash" to 500),
+                listOf("gemini-helium" to 503, "gemini-3.6-flash" to 429, "gemini-3.5-flash-lite" to 500),
                 switches
             )
             assertEquals(listOf(0L, 600L, 600L, 600L), sleepBuckets)
 
-            // Step 2 must stick to gemini-3.6-flash without calling earlier failed models
+            // Step 2 must stick to gemini-3.5-flash-lite without calling earlier failed models
             val countBeforeStep2 = recorded.size
             val act2 = GeminiAgentClient.requestNextActionWithApiKey(
                 apiKey = "unit-test-dummy-token",
@@ -237,7 +237,7 @@ class SkydiveStressTest {
             )
             assertEquals("tap_id", act2.action)
             assertEquals(countBeforeStep2 + 1, recorded.size)
-            assertEquals("gemini-3.6-flash", recorded.last().first)
+            assertEquals("gemini-3.5-flash-lite", recorded.last().first)
             val step2Body = recorded.last().second
             assertTrue(step2Body.contains("WhatsApp'ta X'in sohbetine gir"))
             assertTrue(step2Body.contains("Ekran görüntüsü al"))
@@ -351,9 +351,9 @@ class SkydiveStressTest {
         // 4) HTTP 200 with embedded 503 error and HTTP 200 malformed HTML body fail over cleanly to model #3
         val (sWeird, rWeird) = startMockGeminiServer { model, _, _ ->
             when (model) {
-                "gemini-3.5-flash-lite" -> 200 to """{"error":{"code":503,"message":"Embedded overload"}}"""
-                "gemini-3.8-flash" -> 200 to "<html><body>502 Bad Gateway</body></html>"
-                "gemini-helium" -> 200 to wrapCandidateText("""{"action":"done","speak":"Kurtarıldı"}""")
+                "gemini-3.8-flash" -> 200 to """{"error":{"code":503,"message":"Embedded overload"}}"""
+                "gemini-helium" -> 200 to "<html><body>502 Bad Gateway</body></html>"
+                "gemini-3.6-flash" -> 200 to wrapCandidateText("""{"action":"done","speak":"Kurtarıldı"}""")
                 else -> 500 to "{}"
             }
         }
@@ -377,7 +377,7 @@ class SkydiveStressTest {
             )
             assertEquals("done", act.action)
             assertEquals("Kurtarıldı", act.speak)
-            assertEquals(listOf("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium"), rWeird.map { it.first })
+            assertEquals(listOf("gemini-3.8-flash", "gemini-helium", "gemini-3.6-flash"), rWeird.map { it.first })
         } finally {
             GeminiAgentClient.apiBaseUrl = origBase
             sWeird.stop()
