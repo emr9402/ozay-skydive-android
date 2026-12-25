@@ -171,8 +171,7 @@ class SkydiveModelOrderAndScrollTest {
             "gemini-3.8-flash",
             "gemini-helium",
             "gemini-3.6-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3.1-flash-lite"
+            "gemini-3.5-flash-lite"
         )
         assertEquals(expectedOrder, ModelChainExecutor.MODEL_CHAIN)
         assertEquals(expectedOrder, GeminiAgentClient.MODEL_CHAIN)
@@ -225,8 +224,7 @@ class SkydiveModelOrderAndScrollTest {
                 "gemini-helium",
                 "gemini-3.6-flash",
                 "gemini-3.8-flash",
-                "gemini-3.5-flash-lite",
-                "gemini-3.1-flash-lite"
+                "gemini-3.5-flash-lite"
             ),
             chain
         )
@@ -246,8 +244,7 @@ class SkydiveModelOrderAndScrollTest {
                 "gemini-3.5-flash-lite",
                 "gemini-3.8-flash",
                 "gemini-helium",
-                "gemini-3.6-flash",
-                "gemini-3.1-flash-lite"
+                "gemini-3.6-flash"
             ),
             dedup
         )

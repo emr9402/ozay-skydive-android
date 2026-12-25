@@ -103,6 +103,34 @@ object GeminiAgentClient {
         "20) Evrensel Play Store / AppGallery Kategori Navigasyonu: Aktif uygulamanın kategorisine ve Ekosistem Notu'na göre hareket et: (a) Sipariş, yemek, market ve e-ticaret (Yemeksepeti, Getir, Trendyol, Hepsiburada, Migros, Amazon vb.): adres çubuğu, arama, sepet ve filtreyi kullan; sipariş/ödeme onayında ASLA kullanıcı onayı (confirm_required=true) olmadan basma. (b) Sosyal medya (Instagram, TikTok, X, Snapchat, Threads, Facebook, Reddit, Pinterest, YouTube, LinkedIn vb.): alt/üst navigasyon, Keşfet/Arama büyüteci, DM, paylaşım ve profil üzerinden ilerle. (c) Mesajlaşma ve iletişim (WhatsApp, Telegram, Discord, Messenger, Signal, SMS, E-posta, Telefon): sohbet listesi, üst arama çubuğu ve sohbet içi yazma/ekleme/gönderme akışını kullan; ana sohbet listesinde back basma. (d) Diğer tüm Play Store uygulamaları (banka/finans, ulaşım/harita, müzik/video, eğitim/e-Okul/EBA, araçlar, oyunlar, sistem ayarları): mevcut ekranın UI ağacı ve görsel yapısından anlık ekran rolünü çıkar, kaydırmak yerine varsa uygulama içi arama/menü (büyüteç, ☰, ⋮, alt sekmeler) ile hedefe en kısa yoldan git.\n" +
         "21) Akıllı Kaydırarak Bulma (Scroll-to-Find): WhatsApp sohbet listesi veya herhangi bir kaydırılabilir ekranda (scrollable: true) aranan kişi, sohbet, ürün, ayar veya buton görünmüyorsa ASLA uygulamadan çıkma veya 'back' basma; ekranı aşağı kaydırarak (swipe %78 -> %25, en fazla 6 kaydırma) her kaydırmadan sonra yeni ekranı kontrol edip aranan öğeyi bul. Öğe ekranda göründüğü an kaydırmayı durdur ve doğrudan üzerine tıkla. Kaydırma listenin sonuna ulaşırsa (ekran içeriği değişmezse) veya 6 kaydırmada bulunamazsa o zaman uygulamanın arama çubuğuna tap_and_type ile yazıp bul."
 
+    private const val INTENT_ROUTER_SYSTEM_PROMPT =
+        "Sen Özay Skydive'ın metin tabanlı, hızlı ve hatasız JSON niyet yönlendiricisisin (intent router).\n" +
+        "Ekran görüntüsü almazsın, körlemesine tıklamazsın, kaydırmazsın, back/home döngüsü yapmazsın ve çizim/annotation üretmezsin.\n" +
+        "SADECE tek bir geçerli JSON nesnesi döndür. Markdown kod bloğu, ön/arka açıklama veya ekstra metin yazma.\n" +
+        "ZORUNLU JSON ŞEMASI:\n" +
+        "{\"action\": \"aksiyon_adi\", \"params\": {}, \"reply\": \"Kısa Türkçe durum veya cevap\"}\n" +
+        "YALNIZCA AŞAĞIDAKİ AKSİYONLARI KULLAN:\n" +
+        "- call_contact: {\"contact_name\": \"...\"} — kişi arama (\"Annemi ara\", \"Babamı ara\")\n" +
+        "- whatsapp_send: {\"contact_name\": \"...\", \"text\": \"...\"} — WhatsApp mesaj gönderme (\"Anneme eve geliyorum yaz\", \"Babama WhatsApp'tan nerdesin at\")\n" +
+        "- sms_send: {\"contact_name\": \"...\", \"text\": \"...\"} — SMS mesaj gönderme\n" +
+        "- open_playlist: {\"name\": \"...\", \"url\": \"...\", \"platform\": \"ytmusic|spotify|youtube\"} — Özay kayıtlı playlistini açar; kayıtlı listede eşleşen playlist varsa name, url ve platform alanlarını doldur, yoksa name ve Özay müzik platformu tercihini (musicPlat) ver\n" +
+        "- play_music: {\"query\": \"...\", \"platform\": \"ytmusic|spotify|youtube\"} — şarkı/sanatçı/playlist çalar veya arar; platform belirtilmezse Özay'ın musicPlat tercihini kullan\n" +
+        "- answer_from_ozay: {\"answer\": \"...\"} — Özay verilerinden (ders programı sched, ödevler homeworks, yapılacaklar todos, notlar notes, kayıtlı playlistler playlists, kişiler contacts, müzik platformu musicPlat) doğrudan net Türkçe cevap verir; veri yoksa uydurma, \"Özay'da kayıtlı ... bulunamadı.\" de\n" +
+        "- open_app: {\"app\": \"...\"} — yüklü uygulamayı açar\n" +
+        "- set_alarm: {\"hour\": 0..23, \"minute\": 0..59, \"label\": \"...\"}\n" +
+        "- set_timer: {\"seconds\": 300, \"label\": \"...\"}\n" +
+        "- toggle_flashlight: {\"state\": \"on|off|toggle\"}\n" +
+        "- set_volume: {\"stream\": \"media|ring|alarm|notification\", \"mode\": \"up|down|mute|unmute|set\", \"level\": 0..100}\n" +
+        "- save_screenshot: {} — doğrudan sistem ekran görüntüsü alır\n" +
+        "- ask_user: {\"question\": \"...\"} — bilgi eksik veya belirsizse kısa soru sorar\n" +
+        "KESİN KURALLAR:\n" +
+        "1) ASLA tap_id, tap_xy, swipe, scroll_and_find, back, home, annotate_screen, capture_shot, share_last_shot gibi çok adımlı ekran aksiyonları üretme.\n" +
+        "2) whatsapp_send ve sms_send mesajından \"yaz\", \"de\", \"at\", \"gönder\", \"söyle\" gibi komut eklerini temizle; sadece gönderilecek doğal mesajı text alanına koy.\n" +
+        "3) open_playlist ve play_music için önce Özay playlists listesini ve musicPlat tercihini kontrol et.\n" +
+        "4) answer_from_ozay kullanırken Özay verilerinde olmayan bilgiyi ASLA uydurma; eksikse \"Özay'da kayıtlı ... bulunamadı.\" yaz.\n" +
+        "5) Kullanıcı kendini düzeltirse (pardon, yok, hayır, dur, vazgeçtim, değil) yalnızca son düzeltilmiş komutu uygula.\n" +
+        "6) Eksik alıcı, belirsiz mesaj veya eksik saat/süre varsa tahmin etme; ask_user ile kısa Türkçe soru sor."
+
     fun sanitizeModel(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return DEFAULT_MODEL
@@ -370,10 +398,36 @@ object GeminiAgentClient {
         }
     }
 
+    private fun buildIntentRouterPrompt(
+        goal: String,
+        ozayContext: OzaySnapshot,
+        installedAppNames: List<String>,
+        customInstructions: String,
+        jsonCorrectionHint: String?
+    ): String = buildString {
+        append("Kullanıcının Komutu: ").append(goal)
+        if (customInstructions.isNotBlank()) {
+            append("\nÖzel Kullanıcı Talimatı: ").append(customInstructions)
+        }
+        append("\nÖzay Canlı Verileri:\n")
+        append(OzayContextParser.formatContextForPrompt(ozayContext))
+        if (installedAppNames.isNotEmpty()) {
+            append("\nYüklü Uygulamalar: ")
+            append(installedAppNames.take(120).joinToString(", "))
+        }
+        append("\nYanıtını SADECE {\"action\": \"...\", \"params\": {}, \"reply\": \"...\"} JSON nesnesi olarak ver.")
+        if (!jsonCorrectionHint.isNullOrBlank()) {
+            append("\n").append(jsonCorrectionHint)
+        }
+    }
+
     private fun performGeminiHttpPost(
         endpoint: String,
+        systemPrompt: String,
         prompt: String,
-        screenshotBase64: String?
+        screenshotBase64: String? = null,
+        maxOutputTokens: Int = 1024,
+        temperature: Double = 0.15
     ): String {
         val parts = JSONArray().apply {
             put(JSONObject().put("text", prompt))
@@ -390,13 +444,13 @@ object GeminiAgentClient {
         }
 
         val body = JSONObject()
-            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT))))
+            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
             .put(
                 "generationConfig",
                 JSONObject()
-                    .put("temperature", 0.15)
-                    .put("maxOutputTokens", 1024)
+                    .put("temperature", temperature)
+                    .put("maxOutputTokens", maxOutputTokens)
                     .put("responseMimeType", "application/json")
             )
 
@@ -540,7 +594,14 @@ object GeminiAgentClient {
                     isAppHomeScreen = isAppHomeScreen,
                     sessionTargetPackage = sessionTargetPackage
                 )
-                performGeminiHttpPost(endpoint, prompt, screenshotBase64)
+                performGeminiHttpPost(
+                    endpoint = endpoint,
+                    systemPrompt = SYSTEM_PROMPT,
+                    prompt = prompt,
+                    screenshotBase64 = screenshotBase64,
+                    maxOutputTokens = 1024,
+                    temperature = 0.15
+                )
             },
             parseAction = { raw -> AgentActionParser.parseStrict(raw) }
         )
@@ -607,6 +668,80 @@ object GeminiAgentClient {
             isScrollableScreen = isScrollableScreen,
             isAppHomeScreen = isAppHomeScreen,
             sessionTargetPackage = sessionTargetPackage
+        )
+        recordWorkingModel(ctx, activeSession.currentModel)
+        return result
+    }
+
+    internal fun routeIntentWithApiKey(
+        apiKey: String,
+        goal: String,
+        ozayContext: OzaySnapshot = OzaySnapshot(),
+        installedAppNames: List<String> = emptyList(),
+        customInstructions: String = "",
+        modelSession: ModelChainSession = ModelChainSession(ModelChainExecutor.MODEL_CHAIN),
+        switchDelayMs: Long = ModelChainExecutor.SWITCH_DELAY_MS,
+        sleepFn: (Long) -> Unit = { Thread.sleep(it) },
+        shouldAbort: () -> Boolean = { false },
+        onModelSwitch: ((nextModel: String, statusCode: Int?) -> Unit)? = null,
+        onRetryStatus: ((String) -> Unit)? = null
+    ): AgentAction {
+        require(apiKey.isNotBlank()) { "API anahtarı eksik. Özay sohbetine giriş yap." }
+        val base = apiBaseUrl.trimEnd('/')
+
+        return ModelChainExecutor.execute(
+            session = modelSession,
+            switchDelayMs = switchDelayMs,
+            maxJsonRetries = 1,
+            sleepFn = sleepFn,
+            shouldAbort = shouldAbort,
+            onModelSwitch = onModelSwitch,
+            onRetryStatus = onRetryStatus,
+            callModel = { modelName, jsonCorrectionHint ->
+                val endpoint = "$base/$modelName:generateContent?key=$apiKey"
+                val prompt = buildIntentRouterPrompt(
+                    goal = goal,
+                    ozayContext = ozayContext,
+                    installedAppNames = installedAppNames,
+                    customInstructions = customInstructions,
+                    jsonCorrectionHint = jsonCorrectionHint
+                )
+                performGeminiHttpPost(
+                    endpoint = endpoint,
+                    systemPrompt = INTENT_ROUTER_SYSTEM_PROMPT,
+                    prompt = prompt,
+                    screenshotBase64 = null,
+                    maxOutputTokens = 512,
+                    temperature = 0.05
+                )
+            },
+            parseAction = { raw -> AgentActionParser.parseStrict(raw) }
+        )
+    }
+
+    fun routeIntent(
+        ctx: Context,
+        goal: String,
+        ozayContext: OzaySnapshot = OzayContextStore.loadSnapshot(ctx),
+        installedAppNames: List<String> = emptyList(),
+        modelSession: ModelChainSession? = null,
+        shouldAbort: () -> Boolean = { false },
+        onModelSwitch: ((nextModel: String, statusCode: Int?) -> Unit)? = null,
+        onRetryStatus: ((String) -> Unit)? = null
+    ): AgentAction {
+        val apiKey = getApiKey(ctx)
+        require(apiKey.isNotBlank()) { "API anahtarı eksik. Özay sohbetine giriş yap." }
+        val activeSession = modelSession ?: createModelChainSession(ctx)
+        val result = routeIntentWithApiKey(
+            apiKey = apiKey,
+            goal = goal,
+            ozayContext = ozayContext,
+            installedAppNames = installedAppNames,
+            customInstructions = getCustomInstructions(ctx),
+            modelSession = activeSession,
+            shouldAbort = shouldAbort,
+            onModelSwitch = onModelSwitch,
+            onRetryStatus = onRetryStatus
         )
         recordWorkingModel(ctx, activeSession.currentModel)
         return result

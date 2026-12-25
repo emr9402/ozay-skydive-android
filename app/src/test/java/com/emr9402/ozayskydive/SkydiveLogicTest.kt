@@ -1066,8 +1066,7 @@ class SkydiveLogicTest {
             "gemini-3.8-flash",
             "gemini-helium",
             "gemini-3.6-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3.1-flash-lite"
+            "gemini-3.5-flash-lite"
         )
         assertEquals(expectedChain, ModelChainExecutor.MODEL_CHAIN)
         assertEquals(expectedChain, ModelChainExecutor.buildChain("gemini-3.8-flash"))
@@ -1143,8 +1142,8 @@ class SkydiveLogicTest {
             )
             fail("Expected AgentFriendlyException")
         } catch (e: AgentFriendlyException) {
-            assertEquals(5, calls503)
-            assertEquals(listOf(600L, 600L, 600L, 600L), sleepBuckets503)
+            assertEquals(4, calls503)
+            assertEquals(listOf(600L, 600L, 600L), sleepBuckets503)
             assertTrue(e.message!!.contains("503"))
             assertTrue(e.message!!.contains("Overloaded"))
         }

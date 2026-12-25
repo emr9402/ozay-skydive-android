@@ -277,7 +277,7 @@ class SkydiveStressTest {
             )
             fail("Expected AgentFriendlyException")
         } catch (e: AgentFriendlyException) {
-            assertEquals(5, r503.size)
+            assertEquals(4, r503.size)
             assertTrue(e.message!!.contains("503"))
             assertTrue(e.message!!.contains("Service busy right now"))
         } finally {
@@ -285,7 +285,7 @@ class SkydiveStressTest {
             s503.stop()
         }
 
-        // 2) All 5 return HTTP 429 -> QuotaExceededException with 429
+        // 2) All 4 return HTTP 429 -> QuotaExceededException with 429
         val (s429, r429) = startMockGeminiServer { _, _, _ ->
             429 to """{"error":{"code":429,"message":"Daily quota exhausted"}}"""
         }
@@ -309,7 +309,7 @@ class SkydiveStressTest {
             )
             fail("Expected QuotaExceededException")
         } catch (e: QuotaExceededException) {
-            assertEquals(5, r429.size)
+            assertEquals(4, r429.size)
             assertTrue(e.message!!.contains("429"))
             assertTrue(e.message!!.contains("Daily quota exhausted"))
         } finally {
