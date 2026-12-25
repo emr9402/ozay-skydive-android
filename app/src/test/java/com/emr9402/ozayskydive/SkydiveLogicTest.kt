@@ -1058,7 +1058,246 @@ class SkydiveLogicTest {
         guardB.resetOnUserSteering()
         assertTrue(guardB.evaluateOpenApp("WhatsApp'ı aç", "whatsapp", "com.whatsapp", launcher, "Ana Ekran", launcher).allowed)
     }
+
+    @Test
+    fun modelChainExecutorFailsOverOn503And429With600msAndPinsWorkingModel() {
+        val expectedChain = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-helium",
+            "gemini-3.6-flash",
+            "gemini-3.1-flash-lite"
+        )
+        assertEquals(expectedChain, ModelChainExecutor.MODEL_CHAIN)
+        assertEquals(expectedChain, ModelChainExecutor.buildChain("gemini-3.5-flash-lite"))
+        assertEquals(expectedChain, ModelChainExecutor.buildChain("gemini-2.0-flash"))
+        assertEquals(expectedChain, GeminiAgentClient.MODEL_CHAIN)
+
+        val session = ModelChainSession(expectedChain)
+        val calledStep1 = mutableListOf<String>()
+        val switches = mutableListOf<Pair<String, Int?>>()
+        var sleepBucket = 0L
+        val sleepBuckets = mutableListOf<Long>()
+
+        val act1 = ModelChainExecutor.execute(
+            session = session,
+            switchDelayMs = 600L,
+            sleepFn = { sleepBucket += it },
+            onModelSwitch = { nextModel, code -> switches.add(nextModel to code) },
+            callModel = { model, _ ->
+                if (sleepBucket > 0L) {
+                    sleepBuckets.add(sleepBucket)
+                    sleepBucket = 0L
+                }
+                calledStep1.add(model)
+                when (model) {
+                    "gemini-3.5-flash-lite" -> throw HttpRetryableException(503, "Overloaded")
+                    "gemini-3.8-flash" -> throw HttpRetryableException(429, "Quota exceeded")
+                    "gemini-helium" -> """{"action":"tap_id","params":{"id":4},"expected_screen":"Sohbet","progress":"yaklasiyor"}"""
+                    else -> throw AssertionError("Unexpected model called: $model")
+                }
+            }
+        )
+        assertEquals("tap_id", act1.action)
+        assertEquals("Sohbet", act1.expectedScreen)
+        assertEquals("yaklasiyor", act1.progress)
+        assertEquals(listOf("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium"), calledStep1)
+        assertEquals(listOf(600L, 600L), sleepBuckets)
+        assertEquals(listOf("gemini-3.8-flash" to 503, "gemini-helium" to 429), switches)
+        assertEquals("gemini-helium", session.currentModel)
+        assertTrue(session.isUsingFallback)
+
+        // Step 2 must stick directly to gemini-helium
+        val calledStep2 = mutableListOf<String>()
+        val act2 = ModelChainExecutor.execute(
+            session = session,
+            sleepFn = {},
+            callModel = { model, _ ->
+                calledStep2.add(model)
+                """{"action":"done","params":{"speak":"OK"}}"""
+            }
+        )
+        assertEquals("done", act2.action)
+        assertEquals(listOf("gemini-helium"), calledStep2)
+    }
+
+    @Test
+    fun modelChainExecutorThrowsFullHttpCodeAndShortMessageWhenAllModelsFail() {
+        val session503 = ModelChainSession()
+        var calls503 = 0
+        val sleepBuckets503 = mutableListOf<Long>()
+        var currentSleep = 0L
+        try {
+            ModelChainExecutor.execute(
+                session = session503,
+                sleepFn = { currentSleep += it },
+                callModel = { _, _ ->
+                    if (currentSleep > 0L) {
+                        sleepBuckets503.add(currentSleep)
+                        currentSleep = 0L
+                    }
+                    calls503++
+                    throw HttpRetryableException(503, "Overloaded")
+                }
+            )
+            fail("Expected AgentFriendlyException")
+        } catch (e: AgentFriendlyException) {
+            assertEquals(5, calls503)
+            assertEquals(listOf(600L, 600L, 600L, 600L), sleepBuckets503)
+            assertTrue(e.message!!.contains("503"))
+            assertTrue(e.message!!.contains("Overloaded"))
+        }
+
+        val session429 = ModelChainSession()
+        try {
+            ModelChainExecutor.execute(
+                session = session429,
+                sleepFn = {},
+                callModel = { _, _ -> throw HttpRetryableException(429, "Too many requests") }
+            )
+            fail("Expected QuotaExceededException")
+        } catch (e: QuotaExceededException) {
+            assertTrue(e.message!!.contains("429"))
+            assertTrue(e.message!!.contains("Too many requests"))
+        }
+
+        // HTTP 401 should fail fast on the first model without cycling the chain
+        val session401 = ModelChainSession()
+        var calls401 = 0
+        try {
+            ModelChainExecutor.execute(
+                session = session401,
+                sleepFn = {},
+                callModel = { _, _ ->
+                    calls401++
+                    throw AgentFriendlyException("API anahtarı geçersiz veya yetkisiz (HTTP 401)")
+                }
+            )
+            fail("Expected AgentFriendlyException")
+        } catch (e: AgentFriendlyException) {
+            assertEquals(1, calls401)
+            assertTrue(e.message!!.contains("401"))
+        }
+    }
+
+    @Test
+    fun agentActionParserParsesExpectedScreenAndProgress() {
+        val a1 = AgentActionParser.parseStrict(
+            """{"action":"tap_id","params":{"id":2},"expected_screen":"Arama sonuçları","progress":"yaklaşıyor"}"""
+        )
+        assertEquals("Arama sonuçları", a1.expectedScreen)
+        assertEquals("yaklasiyor", a1.progress)
+
+        assertEquals("ayni", AgentActionParser.parseStrict("""{"action":"wait","progress":"stalled"}""").progress)
+        assertEquals("yaklasiyor", AgentActionParser.parseStrict("""{"action":"wait","goal_progress":"closer"}""").progress)
+        assertEquals("uzaklasti", AgentActionParser.parseStrict("""{"action":"wait","progress":"geriledi"}""").progress)
+        assertEquals("tamamlandi", AgentActionParser.parseStrict("""{"action":"done","progress":"completed"}""").progress)
+    }
+
+    @Test
+    fun screenObstacleDetectorDetectsCaptchaAuthSecureAndPopupsWithoutFalsePositives() {
+        // Secure blank screen
+        val secure = ScreenObstacleDetector.detectHumanHandoffObstacle("com.bank.app", emptyList(), emptyList(), isSecureBlack = true)
+        assertEquals(ObstacleType.SECURE_SCREEN, secure?.type)
+
+        // CAPTCHA
+        val captchaNodes = listOf(
+            SomNode(1, 0, 0, 100, 100, 50, 50, 50, 50, "Ben robot değilim", "recaptcha_checkbox", true, false, false, true, false)
+        )
+        val captcha = ScreenObstacleDetector.detectHumanHandoffObstacle("com.android.chrome", captchaNodes, emptyList(), false)
+        assertEquals(ObstacleType.CAPTCHA, captcha?.type)
+
+        // Password EditText
+        val pwNodes = listOf(
+            SomNode(1, 0, 0, 100, 100, 50, 50, 50, 50, "Şifre", "password_input", true, true, false, false, false)
+        )
+        val auth = ScreenObstacleDetector.detectHumanHandoffObstacle("com.example.app", pwNodes, emptyList(), false)
+        assertEquals(ObstacleType.AUTH_OR_SECRET, auth?.type)
+
+        // Normal Settings row mentioning "Şifreler" (clickable, NOT editable) must NOT false-trigger
+        val settingsNodes = listOf(
+            SomNode(1, 0, 0, 100, 100, 50, 50, 50, 50, "Şifreler ve hesaplar", "title", true, false, false, false, false)
+        )
+        assertEquals(null, ScreenObstacleDetector.detectHumanHandoffObstacle("com.android.settings", settingsNodes, emptyList(), false))
+
+        // Recoverable permission dialog
+        val permHint = ScreenObstacleDetector.detectRecoverableInterrupt(
+            "com.google.android.permissioncontroller", emptyList(), listOf("Kamera izni"), false, "tap_id", 0
+        )
+        assertEquals("permission", permHint?.kind)
+
+        // Recoverable ad/popup with close button
+        val popupNodes = listOf(
+            SomNode(7, 800, 100, 900, 180, 850, 140, 850, 140, "✕", "close_btn", true, false, false, false, false)
+        )
+        val popupHint = ScreenObstacleDetector.detectRecoverableInterrupt(
+            "com.example.app", popupNodes, listOf("Sponsored reklam"), false, "tap_id", 0
+        )
+        assertEquals("popup", popupHint?.kind)
+        assertEquals(7, popupHint?.dismissNodeId)
+    }
+
+    @Test
+    fun recoveryPlannerBlocksRepeatedActionOnUnchangedScreenAndEscalates() {
+        val planner = RecoveryPlanner()
+        planner.observeNewScreen("S1", screenChanged = true, previousProgress = "")
+        val decFirst = planner.evaluateBeforeExecution("S1", "tap_id", "tap_id:5", unchangedCount = 0, hasInAppSearch = true)
+        assertTrue(decFirst.allowExecution)
+        planner.recordExecuted("S1", "tap_id", "tap_id:5", "Ara ikonu", "Arama kutusu")
+
+        // Unchanged screen after tap_id -> 2nd attempt must be blocked with Layer 1 tap_xy/alternative hint
+        planner.observeNewScreen("S1", screenChanged = false, previousProgress = "ayni")
+        val decSecond = planner.evaluateBeforeExecution("S1", "tap_id", "tap_id:5", unchangedCount = 1, hasInAppSearch = true)
+        assertFalse(decSecond.allowExecution)
+        assertFalse(decSecond.escalateToHandoff)
+        assertTrue(decSecond.warningForPrompt!!.contains("tap_xy"))
+
+        // Context includes expected_screen comparison
+        val ctx = planner.buildPromptRecoveryContext(unchangedCount = 1, hasInAppSearch = true, interruptHint = null)
+        assertTrue(ctx!!.contains("Arama kutusu"))
+
+        // Keyboard auto-hide triggers once on unchanged screen after non-typing action
+        assertTrue(planner.shouldAutoHideKeyboard(imeVisible = true, unchangedCount = 1))
+        planner.recordAutoKeyboardHidden()
+        assertFalse(planner.shouldAutoHideKeyboard(imeVisible = true, unchangedCount = 1))
+
+        // Typing action never triggers auto-hide
+        planner.observeNewScreen("S2", screenChanged = true, previousProgress = "yaklasiyor")
+        planner.recordExecuted("S2", "tap_and_type", "tap_and_type:1", "Yaz", "Sonuçlar")
+        planner.observeNewScreen("S2", screenChanged = false, previousProgress = "ayni")
+        assertFalse(planner.shouldAutoHideKeyboard(imeVisible = true, unchangedCount = 1))
+
+        // Second block on the same screen escalates to handoff
+        planner.observeNewScreen("S1", screenChanged = false, previousProgress = "ayni")
+        assertTrue(planner.buildPromptRecoveryContext(unchangedCount = 2, hasInAppSearch = true, interruptHint = null)!!.contains("tap_and_type"))
+        planner.evaluateBeforeExecution("S1", "tap_id", "tap_id:5", unchangedCount = 1, hasInAppSearch = true)
+        val decEscalate = planner.evaluateBeforeExecution("S1", "tap_id", "tap_id:5", unchangedCount = 2, hasInAppSearch = true)
+        assertFalse(decEscalate.allowExecution)
+        assertTrue(decEscalate.escalateToHandoff)
+        assertTrue(decEscalate.warningForPrompt!!.contains("ask_user"))
+    }
+
+    @Test
+    fun recoveryPlannerDetectsPingPongOscillationAndResetsOnHandoff() {
+        val planner = RecoveryPlanner()
+        planner.observeNewScreen("S1", screenChanged = true, previousProgress = "")
+        planner.observeNewScreen("S2", screenChanged = true, previousProgress = "yaklasiyor")
+        planner.observeNewScreen("S1", screenChanged = true, previousProgress = "uzaklasti")
+        assertFalse(planner.hasPingPongOscillation())
+        planner.observeNewScreen("S2", screenChanged = true, previousProgress = "uzaklasti")
+        assertTrue(planner.hasPingPongOscillation())
+
+        val ctx = planner.buildPromptRecoveryContext(unchangedCount = 0, hasInAppSearch = true, interruptHint = null)
+        assertTrue(ctx!!.contains("Salınım Döngüsü"))
+
+        planner.resetOnUserSteeringOrHandoff()
+        assertFalse(planner.hasPingPongOscillation())
+        assertEquals("", planner.lastExpectedScreen)
+        assertEquals(0, planner.noProgressStreak)
+        assertEquals(0, planner.blockedOnCurrentScreen)
+    }
 }
+
 
 
 
