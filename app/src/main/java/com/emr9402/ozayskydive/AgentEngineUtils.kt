@@ -82,7 +82,9 @@ data class AgentAction(
     val caption: String = "",
     val saveToGallery: Boolean = false,
     val clearFirst: Boolean = false,
-    val annotations: List<ScreenAnnotation> = emptyList()
+    val annotations: List<ScreenAnnotation> = emptyList(),
+    val expectedScreen: String = "",
+    val progress: String = ""
 )
 
 enum class ActionSpeedProfile(
@@ -454,6 +456,15 @@ object AgentActionParser {
         val stepLabel = optStr(obj, params, "step_label", "stepLabel", "speak")
         val thought = optStr(obj, params, "thought", "reasoning")
         val speak = optStr(params, obj, "speak", "step_label", "stepLabel", "message")
+        val expectedScreen = optStr(obj, params, "expected_screen", "expectedScreen")
+        val rawProgress = TurkishText.foldTrWords(optStr(obj, params, "progress", "goal_progress", "goalProgress"))
+        val normalizedProgress = when (rawProgress) {
+            "yaklasiyor", "ilerliyor", "progress", "improving", "closer" -> "yaklasiyor"
+            "ayni", "sabit", "stalled", "same", "unchanged" -> "ayni"
+            "uzaklasti", "geriledi", "yanlis", "wrong", "regressed" -> "uzaklasti"
+            "tamamlandi", "bitti", "done", "completed" -> "tamamlandi"
+            else -> rawProgress
+        }
 
         return AgentAction(
             action = actName,
@@ -494,7 +505,9 @@ object AgentActionParser {
             caption = rawCaption,
             saveToGallery = optBoolVal(params, obj, "save_to_gallery", "saveToGallery", default = false),
             clearFirst = optBoolVal(params, obj, "clear_first", "clearFirst", default = false),
-            annotations = parsedAnnotations
+            annotations = parsedAnnotations,
+            expectedScreen = expectedScreen,
+            progress = normalizedProgress
         )
     }
 
@@ -692,6 +705,25 @@ object AgentErrorFormatter {
             "Cihaz belleği yetersiz kaldı; işlem güvenle durduruldu."
         else ->
             "Beklenmeyen bir sorun oluştu, işlem güvenle durduruldu."
+    }
+
+    fun extractShortServerError(rawBody: String, fallback: String): String {
+        val cleanedFallback = fallback.replace(Regex("\\s+"), " ").trim().take(140)
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return cleanedFallback
+        val fromJson = try {
+            val obj = JSONObject(trimmed)
+            val errObj = obj.optJSONObject("error")
+            errObj?.optString("message", "").orEmpty()
+                .ifBlank { obj.optString("message", "") }
+        } catch (_: Exception) {
+            ""
+        }
+        val candidate = fromJson.ifBlank { trimmed }
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(140)
+        return candidate.ifEmpty { cleanedFallback }
     }
 }
 
@@ -1468,3 +1500,548 @@ class AppNavigationGuard {
         openAppCountByKey.clear()
     }
 }
+
+class ModelChainSession(
+    val models: List<String> = ModelChainExecutor.MODEL_CHAIN
+) {
+    init {
+        require(models.isNotEmpty()) { "Model zinciri boş olamaz" }
+    }
+
+    @Volatile
+    private var activeIndex: Int = 0
+
+    val currentModel: String
+        get() = models[activeIndex.coerceIn(0, models.lastIndex)]
+
+    val isUsingFallback: Boolean
+        get() = activeIndex > 0
+
+    fun reset() {
+        activeIndex = 0
+    }
+
+    fun pinIndex(idx: Int) {
+        if (idx in models.indices) {
+            activeIndex = idx
+        }
+    }
+
+    fun candidateIndices(): List<Int> {
+        val safeActive = activeIndex.coerceIn(0, models.lastIndex)
+        return (safeActive..models.lastIndex).toList() + (0 until safeActive).toList()
+    }
+}
+
+object ModelChainExecutor {
+    val MODEL_CHAIN: List<String> = listOf(
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-helium",
+        "gemini-3.6-flash",
+        "gemini-3.1-flash-lite"
+    )
+    const val SWITCH_DELAY_MS: Long = 600L
+
+    private val LEGACY_REGEX = Regex("^(models/)?gemini-(1\\.5|2\\.0|2\\.5)\\b", RegexOption.IGNORE_CASE)
+
+    fun buildChain(preferredModel: String? = null): List<String> {
+        val result = LinkedHashSet<String>()
+        val raw = preferredModel?.trim().orEmpty()
+        if (raw.isNotEmpty() && !LEGACY_REGEX.containsMatchIn(raw)) {
+            val cleaned = if (raw.startsWith("models/", ignoreCase = true)) {
+                raw.substring(7).trim()
+            } else {
+                raw
+            }
+            if (cleaned.isNotEmpty() && !LEGACY_REGEX.containsMatchIn(cleaned)) {
+                result.add(cleaned)
+            }
+        }
+        result.addAll(MODEL_CHAIN)
+        return result.toList()
+    }
+
+    fun execute(
+        session: ModelChainSession,
+        switchDelayMs: Long = SWITCH_DELAY_MS,
+        maxJsonRetries: Int = 1,
+        sleepFn: (Long) -> Unit = { Thread.sleep(it) },
+        shouldAbort: () -> Boolean = { false },
+        onModelSwitch: ((nextModel: String, statusCode: Int?) -> Unit)? = null,
+        onRetryStatus: ((String) -> Unit)? = null,
+        callModel: (modelName: String, jsonCorrectionHint: String?) -> String,
+        parseAction: (String) -> AgentAction = { AgentActionParser.parseStrict(it) }
+    ): AgentAction {
+        val candidates = session.candidateIndices()
+        var lastStatusCode = 0
+        var lastErrorDetail = ""
+        var allQuota429 = true
+
+        for (idxPos in candidates.indices) {
+            if (shouldAbort()) throw AgentAbortedException()
+            val modelIdx = candidates[idxPos]
+            val modelName = session.models[modelIdx]
+
+            for (jsonAttempt in 0..maxJsonRetries) {
+                if (shouldAbort()) throw AgentAbortedException()
+                val hint = if (jsonAttempt == 0) {
+                    null
+                } else {
+                    "Önceki yanıtın geçerli JSON değildi. Sadece tek bir geçerli JSON nesnesi döndür; başka açıklama veya markdown yazma."
+                }
+
+                val rawText: String = try {
+                    callModel(modelName, hint)
+                } catch (e: AgentAbortedException) {
+                    throw e
+                } catch (e: AgentFriendlyException) {
+                    throw e
+                } catch (e: HttpRetryableException) {
+                    if (shouldAbort()) throw AgentAbortedException()
+                    val code = e.statusCode
+                    val detail = AgentErrorFormatter.extractShortServerError(
+                        e.message.orEmpty(),
+                        "HTTP $code"
+                    )
+                    if (code != 429 && code !in 500..599 && code != 404) {
+                        throw AgentFriendlyException("Sunucu yanıt vermedi (HTTP $code): $detail", e)
+                    }
+                    lastStatusCode = code
+                    lastErrorDetail = detail
+                    if (code != 429) allQuota429 = false
+                    if (idxPos < candidates.lastIndex) {
+                        val nextModel = session.models[candidates[idxPos + 1]]
+                        onModelSwitch?.invoke(nextModel, code)
+                        AgentRetryExecutor.sleepInterruptibly(switchDelayMs, sleepFn, shouldAbort)
+                    }
+                    break
+                } catch (e: SocketTimeoutException) {
+                    if (shouldAbort()) throw AgentAbortedException()
+                    allQuota429 = false
+                    lastErrorDetail = AgentErrorFormatter.extractShortServerError(
+                        e.message.orEmpty(),
+                        "Bağlantı zaman aşımı"
+                    )
+                    if (idxPos < candidates.lastIndex) {
+                        val nextModel = session.models[candidates[idxPos + 1]]
+                        onModelSwitch?.invoke(nextModel, null)
+                        AgentRetryExecutor.sleepInterruptibly(switchDelayMs, sleepFn, shouldAbort)
+                    }
+                    break
+                } catch (e: IOException) {
+                    if (shouldAbort()) throw AgentAbortedException()
+                    allQuota429 = false
+                    lastErrorDetail = AgentErrorFormatter.extractShortServerError(
+                        e.message.orEmpty(),
+                        "Ağ bağlantı hatası"
+                    )
+                    if (idxPos < candidates.lastIndex) {
+                        val nextModel = session.models[candidates[idxPos + 1]]
+                        onModelSwitch?.invoke(nextModel, null)
+                        AgentRetryExecutor.sleepInterruptibly(switchDelayMs, sleepFn, shouldAbort)
+                    }
+                    break
+                }
+
+                try {
+                    val action = parseAction(rawText)
+                    session.pinIndex(modelIdx)
+                    return action
+                } catch (e: JSONException) {
+                    if (shouldAbort()) throw AgentAbortedException()
+                    if (jsonAttempt < maxJsonRetries) {
+                        onRetryStatus?.invoke("Yanıt biçimi düzeltiliyor...")
+                    } else {
+                        throw AgentFriendlyException(
+                            "Yapay zeka geçerli yanıt üretemedi. Lütfen tekrar dene.",
+                            e
+                        )
+                    }
+                }
+            }
+        }
+
+        val shortDetail = lastErrorDetail.ifBlank { "Sunucu yanıt vermedi" }
+        if (allQuota429 && lastStatusCode == 429) {
+            throw QuotaExceededException("Tüm modeller kota sınırında (HTTP 429): $shortDetail")
+        }
+        if (lastStatusCode > 0) {
+            throw AgentFriendlyException("Tüm modeller yanıt vermedi (HTTP $lastStatusCode): $shortDetail")
+        }
+        throw AgentFriendlyException("Tüm modeller yanıt vermedi (Ağ/Zaman aşımı): $shortDetail")
+    }
+}
+
+enum class ObstacleType {
+    CAPTCHA,
+    AUTH_OR_SECRET,
+    SECURE_SCREEN
+}
+
+data class DetectedObstacle(
+    val type: ObstacleType,
+    val code: String,
+    val userPrompt: String
+)
+
+data class ScreenInterruptHint(
+    val kind: String,
+    val dismissNodeId: Int?,
+    val promptHint: String
+)
+
+object ScreenObstacleDetector {
+    private val CAPTCHA_PHRASES = listOf(
+        "ben robot degilim", "robot degilim", "i am not a robot", "im not a robot",
+        "recaptcha", "hcaptcha", "captcha", "insan oldugunuzu dogrulayin",
+        "verify you are human", "guvenlik dogrulamasini tamamlayin", "bulmacayi tamamlayin"
+    )
+
+    private val EDITABLE_SECRET_HINTS = listOf(
+        "sifre", "parola", "password", "passwd", "passcode",
+        "pin_code", "pin_entry", "otp", "verification_code", "dogrulama_kodu",
+        "cvv", "card_number", "kart_numara", "security_code"
+    )
+
+    private val AUTH_PROMPT_PHRASES = listOf(
+        "sifrenizi girin", "parolanizi girin", "enter your password",
+        "dogrulama kodunu girin", "enter verification code", "sms kodunu girin",
+        "tek kullanimlik sifre", "parmak izinizi okutun", "kimliginizi dogrulayin",
+        "3d secure"
+    )
+
+    private val BIOMETRIC_PKG_HINTS = listOf("biometrics", "keyguard", "credential")
+    private val BIOMETRIC_VERIFY_HINTS = listOf(
+        "dogrula", "verify", "parmak izi", "fingerprint", "yuz", "face", "pin", "desen", "pattern", "sifre", "parola"
+    )
+
+    private val PERMISSION_PKG_HINTS = listOf("permissioncontroller", "packageinstaller")
+    private val PERMISSION_LABEL_HINTS = listOf(
+        "uygulamayi kullanirken", "while using the app", "yalnizca bu sefer", "only this time"
+    )
+
+    private val DISMISS_LABEL_EXACT = setOf(
+        "reklami atla", "skip ad", "reklami kapat", "close ad",
+        "simdi degil", "not now", "daha sonra", "maybe later",
+        "hayir tesekkurler", "no thanks", "kapat", "close", "atla", "skip", "dismiss"
+    )
+    private val DISMISS_RES_ID_HINTS = listOf("close_btn", "close_button", "dismiss", "skip_ad", "ad_close")
+    private val POPUP_CONTEXT_HINTS = listOf(
+        "reklam", "sponsored", "sponsorlu", "cerez", "cookie", "kampanya",
+        "premium", "ucretsiz dene", "bildirimleri ac", "degerlendir", "puan ver",
+        "guncelleme", "ad_badge", "ad_container", "reklami atla", "skip ad"
+    )
+
+    private val NON_KEYBOARD_BLOCKING_ACTIONS = setOf(
+        "tap_and_type", "type_text", "clear_text", "press_enter"
+    )
+
+    fun detectHumanHandoffObstacle(
+        activePackage: String,
+        nodes: List<SomNode>,
+        passiveTexts: List<String>,
+        isSecureBlack: Boolean
+    ): DetectedObstacle? {
+        if (isSecureBlack && nodes.isEmpty() && passiveTexts.isEmpty()) {
+            return DetectedObstacle(
+                type = ObstacleType.SECURE_SCREEN,
+                code = "secure_screen",
+                userPrompt = "🔒 Korumalı ekran (şifre/banka/FLAG_SECURE) algılandı. İşlemi tamamlayıp 'Devam Et'e bas."
+            )
+        }
+
+        val foldedCorpus = buildString {
+            for (n in nodes) {
+                append(' ').append(TurkishText.foldTrWords(n.label))
+                append(' ').append(TurkishText.foldTrWords(n.resId))
+            }
+            for (t in passiveTexts) {
+                append(' ').append(TurkishText.foldTrWords(t))
+            }
+        }
+
+        if (CAPTCHA_PHRASES.any { foldedCorpus.contains(it) }) {
+            return DetectedObstacle(
+                type = ObstacleType.CAPTCHA,
+                code = "captcha",
+                userPrompt = "🤖 Güvenlik doğrulaması (CAPTCHA) algılandı. Doğrulamayı tamamlayıp 'Devam Et'e bas."
+            )
+        }
+
+        val hasEditableSecret = nodes.any { n ->
+            if (!n.editable) return@any false
+            val lbl = TurkishText.foldTrWords(n.label)
+            val resLower = n.resId.lowercase(Locale.ROOT)
+            val resFold = TurkishText.foldTrWords(n.resId)
+            EDITABLE_SECRET_HINTS.any { hint ->
+                lbl.contains(hint) || resLower.contains(hint) || resFold.contains(hint)
+            }
+        }
+
+        val hasAuthPrompt = AUTH_PROMPT_PHRASES.any { foldedCorpus.contains(it) }
+
+        val pkgLower = activePackage.trim().lowercase(Locale.ROOT)
+        val hasBiometricOverlay = BIOMETRIC_PKG_HINTS.any { pkgLower.contains(it) } &&
+            BIOMETRIC_VERIFY_HINTS.any { foldedCorpus.contains(it) }
+
+        if (hasEditableSecret || hasAuthPrompt || hasBiometricOverlay) {
+            return DetectedObstacle(
+                type = ObstacleType.AUTH_OR_SECRET,
+                code = "auth_or_secret",
+                userPrompt = "🔐 Şifre / doğrulama ekranı algılandı. Güvenliğin için girişi tamamlayıp 'Devam Et'e bas."
+            )
+        }
+
+        return null
+    }
+
+    fun detectRecoverableInterrupt(
+        activePackage: String,
+        nodes: List<SomNode>,
+        passiveTexts: List<String>,
+        imeVisible: Boolean,
+        lastActionName: String,
+        unchangedCount: Int
+    ): ScreenInterruptHint? {
+        val pkgLower = activePackage.trim().lowercase(Locale.ROOT)
+        val hasPermLabel = nodes.any { n ->
+            val lbl = TurkishText.foldTrWords(n.label)
+            PERMISSION_LABEL_HINTS.any { lbl.contains(it) }
+        }
+        if (PERMISSION_PKG_HINTS.any { pkgLower.contains(it) } || hasPermLabel) {
+            return ScreenInterruptHint(
+                kind = "permission",
+                dismissNodeId = null,
+                promptHint = "İzin diyalogu algılandı: Hedef için gerçekten gerekli değilse reddet/kapat; izin gerekiyorsa confirm_required=true veya ask_user ile kullanıcıya sor."
+            )
+        }
+
+        val screenContext = buildString {
+            for (n in nodes) {
+                append(' ').append(TurkishText.foldTrWords(n.label))
+                append(' ').append(n.resId.lowercase(Locale.ROOT))
+            }
+            for (t in passiveTexts) {
+                append(' ').append(TurkishText.foldTrWords(t))
+            }
+        }
+        val hasPopupContext = POPUP_CONTEXT_HINTS.any { screenContext.contains(it) }
+        if (hasPopupContext) {
+            val dismissNode = nodes.firstOrNull { n ->
+                val raw = n.label.trim()
+                val folded = TurkishText.foldTrWords(raw)
+                val resLower = n.resId.lowercase(Locale.ROOT)
+                raw == "✕" || raw == "×" ||
+                    folded in DISMISS_LABEL_EXACT ||
+                    DISMISS_RES_ID_HINTS.any { resLower.contains(it) }
+            }
+            if (dismissNode != null) {
+                return ScreenInterruptHint(
+                    kind = "popup",
+                    dismissNodeId = dismissNode.id,
+                    promptHint = "Popup/reklam/çerez penceresi algılandı: Önce [${dismissNode.id}] ('${dismissNode.label.ifBlank { dismissNode.resId }.take(24)}') kapatma/atlama düğmesine tap_id ile basıp hedef ekrana dön."
+                )
+            }
+        }
+
+        if (imeVisible && unchangedCount >= 1 && lastActionName.lowercase(Locale.ROOT) !in NON_KEYBOARD_BLOCKING_ACTIONS) {
+            return ScreenInterruptHint(
+                kind = "keyboard",
+                dismissNodeId = null,
+                promptHint = "Klavye ekranın alt kısmını kapatıyor olabilir: Aradığın buton görünmüyorsa önce klavyeyi gizlemeyi veya yukarı kaydırmayı dene."
+            )
+        }
+
+        return null
+    }
+}
+
+data class RecoveryDecision(
+    val allowExecution: Boolean,
+    val warningForPrompt: String? = null,
+    val escalateToHandoff: Boolean = false,
+    val logNote: String? = null
+)
+
+class RecoveryPlanner {
+    private companion object {
+        val EXEMPT_ACTIONS = setOf("done", "ask_user", "annotate_screen", "clear_annotations")
+        val KEYBOARD_INTENDED_ACTIONS = setOf("tap_and_type", "type_text", "clear_text", "press_enter", "wait")
+        const val MAX_RECENT_SCREENS = 6
+    }
+
+    var lastExpectedScreen: String = ""
+        private set
+    var lastExecutedActionName: String = ""
+        private set
+    var lastExecutedActionDesc: String = ""
+        private set
+    var noProgressStreak: Int = 0
+        private set
+    var blockedOnCurrentScreen: Int = 0
+        private set
+
+    private var currentScreenSig: String = ""
+    private var autoHidKeyboardOnScreenSig: String? = null
+    private val recentScreenSigs = ArrayDeque<String>()
+    private val screenActionCounts = HashMap<String, Int>()
+
+    fun observeNewScreen(screenSig: String, screenChanged: Boolean, previousProgress: String) {
+        currentScreenSig = screenSig
+        recentScreenSigs.addLast(screenSig)
+        while (recentScreenSigs.size > MAX_RECENT_SCREENS) {
+            recentScreenSigs.removeFirst()
+        }
+
+        val normProg = TurkishText.foldTrWords(previousProgress)
+        if (!screenChanged || normProg == "ayni" || normProg == "uzaklasti") {
+            noProgressStreak++
+        } else {
+            noProgressStreak = 0
+        }
+
+        if (screenChanged) {
+            blockedOnCurrentScreen = 0
+            autoHidKeyboardOnScreenSig = null
+        }
+    }
+
+    fun hasPingPongOscillation(): Boolean {
+        if (recentScreenSigs.size < 4) return false
+        val list = recentScreenSigs.toList()
+        val s1 = list[list.size - 4]
+        val s2 = list[list.size - 3]
+        val s3 = list[list.size - 2]
+        val s4 = list[list.size - 1]
+        return s1 != s2 && s1 == s3 && s2 == s4
+    }
+
+    fun shouldAutoHideKeyboard(imeVisible: Boolean, unchangedCount: Int): Boolean {
+        if (!imeVisible || unchangedCount < 1) return false
+        val last = lastExecutedActionName.lowercase(Locale.ROOT)
+        if (last.isEmpty() || last in KEYBOARD_INTENDED_ACTIONS) return false
+        return autoHidKeyboardOnScreenSig != currentScreenSig
+    }
+
+    fun recordAutoKeyboardHidden() {
+        autoHidKeyboardOnScreenSig = currentScreenSig
+    }
+
+    private fun buildTierHint(unchangedCount: Int, hasInAppSearch: Boolean): String? {
+        return when {
+            unchangedCount >= 3 || noProgressStreak >= 4 ->
+                "KRİZ KURTARMA (Katman 3 - Devir): $unchangedCount adımdır ekran değişmedi / ilerleme yok. " +
+                    "Aynı yöntemi bırak; uygulama içi arama veya farklı ekran işe yaramıyorsa ask_user ile kullanıcıdan yardım iste."
+            unchangedCount >= 2 || noProgressStreak >= 2 ->
+                if (hasInAppSearch) {
+                    "KRİZ KURTARMA (Katman 2 - Strateji Değişimi): Önceki strateji ilerlemiyor. " +
+                        "Uygulamadaki arama çubuğuna / büyüteç ikonuna tap_and_type ile aranan ifadeyi yaz."
+                } else {
+                    "KRİZ KURTARMA (Katman 2 - Strateji Değişimi): Önceki strateji ilerlemiyor. " +
+                        "search_in_app, open_settings, open_url veya scroll_and_find ile alternatif yola geç."
+                }
+            unchangedCount == 1 ->
+                when (lastExecutedActionName.lowercase(Locale.ROOT)) {
+                    "tap_id" ->
+                        "KURTARMA (Katman 1 - Yöntem Değiştir): tap_id ekranı değiştirmedi; tap_xy ile görsel merkez koordinatına tıklamayı veya kaydırmayı dene."
+                    "tap_xy" ->
+                        "KURTARMA (Katman 1 - Yöntem Değiştir): tap_xy ekranı değiştirmedi; etiketli tap_id öğesini, hafif kaydırılmış koordinatı veya uzun basmayı dene."
+                    "type_text" ->
+                        "KURTARMA (Katman 1 - Yöntem Değiştir): type_text ekranı değiştirmedi; önce kutuya tap_and_type ile odaklanıp yaz."
+                    "swipe", "scroll_and_find" ->
+                        if (hasInAppSearch) {
+                            "KURTARMA (Katman 1 - Yöntem Değiştir): Kaydırma ekranı değiştirmedi; arama çubuğuna tap_and_type kullan veya ters yöne kaydır."
+                        } else {
+                            "KURTARMA (Katman 1 - Yöntem Değiştir): Kaydırma ekranı değiştirmedi; ters yöne kaydırmayı veya farklı bir öğeye dokunmayı dene."
+                        }
+                    else ->
+                        "KURTARMA (Katman 1 - Yöntem Değiştir): Son aksiyon ekranı değiştirmedi; aynı adımı tekrarlamak yerine alternatif yöntem dene."
+                }
+            else -> null
+        }
+    }
+
+    fun buildPromptRecoveryContext(
+        unchangedCount: Int,
+        hasInAppSearch: Boolean,
+        interruptHint: ScreenInterruptHint?
+    ): String? {
+        val parts = mutableListOf<String>()
+        if (lastExpectedScreen.isNotBlank()) {
+            parts.add(
+                "Önceki Beklenen Ekran (expected_screen): '$lastExpectedScreen' -> Gerçek ekranla (actual_screen) karşılaştır; uyuşmuyorsa uygulamadan çık-gir yapmadan toparla."
+            )
+        }
+        if (interruptHint != null && interruptHint.promptHint.isNotBlank()) {
+            parts.add(interruptHint.promptHint)
+        }
+        if (hasPingPongOscillation()) {
+            parts.add(
+                "KRİZ KURTARMA (Salınım Döngüsü): İki ekran arasında gidip geliyorsun! Aynı geçişi tekrarlama; uygulama içi arama (tap_and_type), farklı menü veya sistem aksiyonuna geç."
+            )
+        }
+        buildTierHint(unchangedCount, hasInAppSearch)?.let { parts.add(it) }
+        return if (parts.isEmpty()) null else parts.joinToString("\n")
+    }
+
+    fun evaluateBeforeExecution(
+        screenSig: String,
+        actionName: String,
+        actionSig: String,
+        unchangedCount: Int,
+        hasInAppSearch: Boolean
+    ): RecoveryDecision {
+        val normAction = actionName.trim().lowercase(Locale.ROOT)
+        if (normAction in EXEMPT_ACTIONS) {
+            return RecoveryDecision(allowExecution = true)
+        }
+
+        val key = "$screenSig||$actionSig"
+        val priorCount = screenActionCounts[key] ?: 0
+        val shouldBlock = priorCount >= 2 || (unchangedCount >= 1 && priorCount >= 1 && normAction != "wait")
+        if (!shouldBlock) {
+            return RecoveryDecision(allowExecution = true)
+        }
+
+        blockedOnCurrentScreen++
+        val escalate = blockedOnCurrentScreen >= 2 || unchangedCount >= 3
+        val warning = buildTierHint(maxOf(unchangedCount, if (escalate) 3 else 1), hasInAppSearch)
+            ?: "UYARI: Aynı aksiyon bu ekranda daha önce denendi ve engellendi; farklı bir yöntem dene."
+        val note = if (priorCount >= 2) {
+            "aynı ekran+aksiyon 2+ kez denendi"
+        } else {
+            "değişmeyen ekranda tekrar aksiyon engellendi"
+        }
+        return RecoveryDecision(
+            allowExecution = false,
+            warningForPrompt = warning,
+            escalateToHandoff = escalate,
+            logNote = note
+        )
+    }
+
+    fun recordExecuted(
+        screenSig: String,
+        actionName: String,
+        actionSig: String,
+        actionDesc: String,
+        expectedScreen: String
+    ) {
+        val key = "$screenSig||$actionSig"
+        screenActionCounts[key] = (screenActionCounts[key] ?: 0) + 1
+        lastExecutedActionName = actionName.trim().lowercase(Locale.ROOT)
+        lastExecutedActionDesc = actionDesc
+        lastExpectedScreen = expectedScreen.trim()
+    }
+
+    fun resetOnUserSteeringOrHandoff() {
+        noProgressStreak = 0
+        blockedOnCurrentScreen = 0
+        autoHidKeyboardOnScreenSig = null
+        recentScreenSigs.clear()
+        screenActionCounts.clear()
+        lastExpectedScreen = ""
+    }
+}
+

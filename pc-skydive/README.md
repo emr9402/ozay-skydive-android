@@ -70,6 +70,16 @@ python -m venv .venv
 
 ---
 
+## Otomatik Ücretsiz Model Zinciri & Krizden Çıkma Motoru
+
+- **Ücretsiz Model Zinciri (`MODEL_CHAIN`):** `gemini-3.5-flash-lite` → `gemini-3.8-flash` → `gemini-helium` → `gemini-3.6-flash` → `gemini-3.1-flash-lite`.
+- **Sıfır Hatalı Aksiyon Garantisi:** `HTTP 503 / 500 / 502 / 504 / 429 / 404` veya bağlantı zaman aşımında ekrana hiçbir tıklama/tuş basma yapılmaz; 600 ms beklenerek sıradaki ücretsiz modele geçilir, çalışan model görev boyunca yapışkan (sticky) tutulur ve Pill üzerinde `Yedek model: ...` gösterilir. Tüm modeller yanıt vermezse tam HTTP kodu + kısa sunucu mesajı bildirilir.
+- **Optimize Görüntü Sıkıştırma:** Ekran görüntüleri RAM içinde en fazla `720px` genişlikte ve `%72` JPEG kalitesinde sıkıştırılır.
+- **Kademeli Kurtarma (Loop Breaker & Reflection):** Her adımda `expected_screen` ve `progress` takip edilir; aynı ekran ve aksiyon 2 kez tekrarlanmaz (`Esc`, `double_click`, `Ctrl+F`/`Ctrl+L`, `scroll` alternatifleri devreye girer), açık uygulamaya tekrar `open_app` çağrılmaz ve salınım döngüleri tespit edilir.
+- **Temiz Devir / Devam (Takeover Handoff):** Windows Güvenliği/UAC, CAPTCHA, şifre/2FA veya çözülemeyen takılma durumunda ajan duraklar ve `[▶ Devam Et] / [✕ İptal]` çubuğuyla kontrolü size devreder; bu sürede fare/klavye hareketiniz iptal sayılmaz, işiniz bitince aynı görev kaldığı yerden sürer.
+
+---
+
 ## Gizlilik Notları
 
 - `pc-skydive/config.json`, `.venv/`, ve `__pycache__/` klasörleri `.gitignore` içindedir; API anahtarınız repoya asla gönderilmez.

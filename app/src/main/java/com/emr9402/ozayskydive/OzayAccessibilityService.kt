@@ -89,7 +89,7 @@ class OzayAccessibilityService : AccessibilityService() {
         private const val VOICE_SILENCE_COMMIT_MS = 2400L
         private const val MAX_AGENT_STEPS = 20
         private const val SOM_TARGET_WIDTH = 720
-        private const val SOM_JPEG_QUALITY = 75
+        private const val SOM_JPEG_QUALITY = 72
         private const val MAX_SOM_NODES = 65
 
         private val APP_ALIASES: Map<String, List<String>> = mapOf(
@@ -1150,7 +1150,11 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun requestUserInput(question: String): String? {
+    private fun requestUserInput(
+        question: String,
+        allowQuickResume: Boolean = false,
+        timeoutSeconds: Long = CONFIRM_TIMEOUT_SECONDS
+    ): String? {
         if (stopFlag.get() || !Settings.canDrawOverlays(this)) return null
         val answerRef = AtomicReference<String?>(null)
         val decided = AtomicBoolean(false)
@@ -1243,6 +1247,18 @@ class OzayAccessibilityService : AccessibilityService() {
             inputRowLocal.addView(btnSend)
             container.addView(inputRowLocal)
 
+            if (allowQuickResume) {
+                val btnResume = makeGradientChip("▶ Devam Et", "#059669", "#10B981") {
+                    finishAnswer("devam")
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        dp(36)
+                    ).apply { topMargin = dp(8) }
+                }
+                container.addView(btnResume)
+            }
+
             val btnRowLocal = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
@@ -1282,7 +1298,7 @@ class OzayAccessibilityService : AccessibilityService() {
         }
 
         return try {
-            val completed = latch.await(CONFIRM_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            val completed = latch.await(timeoutSeconds.coerceAtLeast(10L), TimeUnit.SECONDS)
             if (completed && !stopFlag.get()) answerRef.get() else null
         } catch (_: InterruptedException) {
             null
@@ -2783,7 +2799,7 @@ class OzayAccessibilityService : AccessibilityService() {
 
                                 val origW = sw.width.coerceAtLeast(1)
                                 val origH = sw.height.coerceAtLeast(1)
-                                val targetW = SOM_TARGET_WIDTH
+                                val targetW = origW.coerceAtMost(SOM_TARGET_WIDTH)
                                 val targetH = (origH * targetW.toFloat() / origW).roundToInt().coerceAtLeast(120)
                                 val rawScaled = Bitmap.createScaledBitmap(sw, targetW, targetH, true)
                                 sw.recycle()
@@ -4084,6 +4100,25 @@ class OzayAccessibilityService : AccessibilityService() {
         else -> act.action
     }
 
+    private fun isImeWindowVisible(): Boolean {
+        return try {
+            windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun hideSoftKeyboardForRecovery(): Boolean {
+        if (!isImeWindowVisible()) return false
+        return try {
+            val ok = performGlobalAction(GLOBAL_ACTION_BACK)
+            if (ok) sleepInterruptible(350L)
+            ok
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun runGoal(goal: String) {
         if (running.getAndSet(true)) return
         stopFlag.set(false)
@@ -4097,10 +4132,15 @@ class OzayAccessibilityService : AccessibilityService() {
             var currentPlan: List<String> = emptyList()
             val loopGuard = LoopGuard()
             val navGuard = AppNavigationGuard()
+            val recoveryPlanner = RecoveryPlanner()
+            val modelSession = GeminiAgentClient.createModelChainSession(this)
+            val handedOffScreenSigs = HashSet<String>()
             val defaultLauncherPkg = getDefaultLauncherPackage()
             var lastActionDesc = ""
             var pendingExtraWarning: String? = null
             var pendingShareConfirmContext = ""
+            var prevScreenSig: String? = null
+            var lastReportedProgress = ""
             var effectiveMaxSteps = MAX_AGENT_STEPS
 
             fun drainSteering(stepNum: Int) {
@@ -4115,6 +4155,10 @@ class OzayAccessibilityService : AccessibilityService() {
                     pendingSteeringWake = false
                     loopGuard.resetOnUserSteering()
                     navGuard.resetOnUserSteering()
+                    recoveryPlanner.resetOnUserSteeringOrHandoff()
+                    handedOffScreenSigs.clear()
+                    prevScreenSig = null
+                    lastReportedProgress = ""
                     effectiveMaxSteps = (effectiveMaxSteps + 4).coerceAtMost(28)
                 }
             }
@@ -4131,9 +4175,62 @@ class OzayAccessibilityService : AccessibilityService() {
                     drainSteering(step)
 
                     // 1. OBSERVE: fresh UI tree + fresh 720p SoM screenshot every step
-                    setStatus("Adım $step/$effectiveMaxSteps · Ekran inceleniyor...", "#A78BFA")
-                    val obs = collectSomObservation()
-                    val shot = captureSomScreenshot(obs.nodes, obs.screenWidth, obs.screenHeight)
+                    val backupSuffix = if (modelSession.isUsingFallback) " · Yedek model: ${modelSession.currentModel}" else ""
+                    setStatus("Adım $step/$effectiveMaxSteps · Ekran inceleniyor$backupSuffix...", "#A78BFA")
+                    var obs = collectSomObservation()
+                    var shot = captureSomScreenshot(obs.nodes, obs.screenWidth, obs.screenHeight)
+                    var screenSig = "${obs.activePackage}|${obs.uiHash}|${shot.visualHash}"
+                    val screenChanged = (prevScreenSig == null || prevScreenSig != screenSig)
+                    prevScreenSig = screenSig
+
+                    loopGuard.observeScreen(screenSig)
+                    navGuard.observeScreen(obs.activePackage, obs.uiHash, defaultLauncherPkg)
+                    recoveryPlanner.observeNewScreen(screenSig, screenChanged, lastReportedProgress)
+
+                    // Automatic recovery: hide keyboard if it blocks unchanged screen (without counting as navGuard back)
+                    var imeVisible = isImeWindowVisible()
+                    if (!screenChanged && recoveryPlanner.shouldAutoHideKeyboard(imeVisible, loopGuard.unchangedCount)) {
+                        if (hideSoftKeyboardForRecovery()) {
+                            recoveryPlanner.recordAutoKeyboardHidden()
+                            completedSteps.add("Adım $step: otomatik kurtarma -> ekranı kapatan klavye gizlendi")
+                            obs = collectSomObservation()
+                            shot = captureSomScreenshot(obs.nodes, obs.screenWidth, obs.screenHeight)
+                            screenSig = "${obs.activePackage}|${obs.uiHash}|${shot.visualHash}"
+                            prevScreenSig = screenSig
+                            imeVisible = isImeWindowVisible()
+                            loopGuard.observeScreen(screenSig)
+                            navGuard.observeScreen(obs.activePackage, obs.uiHash, defaultLauncherPkg)
+                        }
+                    }
+
+                    // Clean human takeover/handoff for CAPTCHA, password/OTP, or unreadable FLAG_SECURE screens
+                    val obstacle = ScreenObstacleDetector.detectHumanHandoffObstacle(
+                        activePackage = obs.activePackage,
+                        nodes = obs.nodes,
+                        passiveTexts = obs.passiveTexts,
+                        isSecureBlack = shot.isSecureBlack
+                    )
+                    if (obstacle != null && screenSig !in handedOffScreenSigs) {
+                        handedOffScreenSigs.add(screenSig)
+                        setStatus("🔒 Kullanıcı devri bekleniyor...", "#FBBF24")
+                        val handoffAns = requestUserInput(
+                            question = obstacle.userPrompt,
+                            allowQuickResume = true,
+                            timeoutSeconds = 120L
+                        )
+                        if (handoffAns == null) {
+                            setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                            break
+                        }
+                        completedSteps.add("Adım $step: kullanıcı engeli (${obstacle.code}) tamamladı -> '$handoffAns'")
+                        loopGuard.resetOnUserSteering()
+                        navGuard.resetOnUserSteering()
+                        recoveryPlanner.resetOnUserSteeringOrHandoff()
+                        prevScreenSig = null
+                        lastReportedProgress = ""
+                        sleepInterruptible(400L)
+                        continue
+                    }
 
                     val secureWarning = if (shot.isSecureBlack) {
                         "FLAG_SECURE korumalı ekran — görüntü alınamadı, sadece UI düğüm listesini kullan."
@@ -4146,16 +4243,25 @@ class OzayAccessibilityService : AccessibilityService() {
                         }
                     }
 
-                    val screenSig = "${obs.activePackage}|${obs.uiHash}|${shot.visualHash}"
-                    loopGuard.observeScreen(screenSig)
-                    navGuard.observeScreen(obs.activePackage, obs.uiHash, defaultLauncherPkg)
+                    val interruptHint = ScreenObstacleDetector.detectRecoverableInterrupt(
+                        activePackage = obs.activePackage,
+                        nodes = obs.nodes,
+                        passiveTexts = obs.passiveTexts,
+                        imeVisible = imeVisible,
+                        lastActionName = recoveryPlanner.lastExecutedActionName,
+                        unchangedCount = loopGuard.unchangedCount
+                    )
+                    val recoveryHint = recoveryPlanner.buildPromptRecoveryContext(
+                        unchangedCount = loopGuard.unchangedCount,
+                        hasInAppSearch = AppNavigationGuard.hasInAppSearchNode(obs.nodes),
+                        interruptHint = interruptHint
+                    )
                     val loopWarning = loopGuard.buildStuckWarning(lastActionDesc)
-
                     val screenInfo = "${obs.screenWidth}x${obs.screenHeight} (koordinatlar 0..1000 normalize)"
 
                     drainSteering(step)
 
-                    // 2. THINK & PLAN: Ask Gemini with full original goal, active app/package, live steering, plan, memory, screenshot status, SoM image + UI tree
+                    // 2. THINK & PLAN: Ask Gemini via automatic free MODEL_CHAIN failover
                     val act = GeminiAgentClient.requestNextAction(
                         ctx = this,
                         goal = cleanGoal,
@@ -4174,11 +4280,18 @@ class OzayAccessibilityService : AccessibilityService() {
                         activeAnnotationsCount = activeAnnotationsCount,
                         loopWarning = loopWarning,
                         secureScreenWarning = secureWarning,
+                        recoveryHint = recoveryHint,
                         extraWarning = pendingExtraWarning,
+                        modelSession = modelSession,
                         shouldAbort = { stopFlag.get() },
+                        onModelSwitch = { nextModel, code ->
+                            val codeTag = if (code != null && code > 0) " (HTTP $code)" else ""
+                            setStatus("🔄 Yedek model: $nextModel$codeTag", "#FBBF24")
+                        },
                         onRetryStatus = { msg -> setStatus("⏳ $msg", "#FBBF24") }
                     )
                     pendingExtraWarning = null
+                    lastReportedProgress = act.progress
 
                     if (act.plan.isNotEmpty()) {
                         currentPlan = act.plan
@@ -4234,6 +4347,40 @@ class OzayAccessibilityService : AccessibilityService() {
                     }
 
                     val actionSig = "${act.action}:${act.id}:${act.x / 15}:${act.y / 15}:${act.direction}:${act.text.take(16)}:${act.app}:${act.contact.take(16)}:${act.url.take(20)}"
+                    val recDec = recoveryPlanner.evaluateBeforeExecution(
+                        screenSig = screenSig,
+                        actionName = act.action,
+                        actionSig = actionSig,
+                        unchangedCount = loopGuard.unchangedCount,
+                        hasInAppSearch = AppNavigationGuard.hasInAppSearchNode(obs.nodes)
+                    )
+                    if (!recDec.allowExecution) {
+                        completedSteps.add("Adım $step: ${act.action} engellendi (${recDec.logNote ?: "kurtarma koruması"})")
+                        if (recDec.escalateToHandoff) {
+                            val ans = requestUserInput(
+                                question = "⚠ Ekran değişmediği için durakladım. Engeli geçip 'Devam Et'e basabilir veya yeni talimat yazabilirsin.",
+                                allowQuickResume = true,
+                                timeoutSeconds = 120L
+                            )
+                            if (ans == null) {
+                                setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                                break
+                            }
+                            completedSteps.add("Adım $step: kullanıcı takılma devrini tamamladı -> '$ans'")
+                            loopGuard.resetOnUserSteering()
+                            navGuard.resetOnUserSteering()
+                            recoveryPlanner.resetOnUserSteeringOrHandoff()
+                            prevScreenSig = null
+                            lastReportedProgress = ""
+                            sleepInterruptible(350L)
+                            continue
+                        }
+                        pendingExtraWarning = recDec.warningForPrompt
+                        sleepInterruptible(120L)
+                        step++
+                        continue
+                    }
+
                     if (loopGuard.shouldBlockRepeatedAction(actionSig)) {
                         completedSteps.add("Adım $step: aynı aksiyon ($actionSig) takılma nedeniyle engellendi")
                         if (loopGuard.unchangedCount >= 4) {
@@ -4663,7 +4810,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         }
                         "ask_user" -> {
                             val q = act.question.ifBlank { act.speak.ifBlank { "Devam etmek için bilgi verir misin?" } }
-                            val answer = requestUserInput(q)
+                            val answer = requestUserInput(q, allowQuickResume = true, timeoutSeconds = 120L)
                             loopGuard.recordExecutedAction(act.action)
                             navGuard.recordActionExecuted(act.action, obs.activePackage)
                             if (answer == null) {
@@ -4671,6 +4818,10 @@ class OzayAccessibilityService : AccessibilityService() {
                                 break
                             }
                             completedSteps.add("Adım $step: ask_user('$q') -> kullanıcı yanıtı: '$answer'")
+                            loopGuard.resetOnUserSteering()
+                            recoveryPlanner.resetOnUserSteeringOrHandoff()
+                            prevScreenSig = null
+                            lastReportedProgress = ""
                             step++
                             continue
                         }
@@ -4691,6 +4842,13 @@ class OzayAccessibilityService : AccessibilityService() {
                     if (act.action !in setOf("back", "open_app")) {
                         navGuard.recordActionExecuted(act.action, obs.activePackage)
                     }
+                    recoveryPlanner.recordExecuted(
+                        screenSig = screenSig,
+                        actionName = act.action,
+                        actionSig = actionSig,
+                        actionDesc = pillDesc,
+                        expectedScreen = act.expectedScreen
+                    )
 
                     waitForScreenToSettle(
                         actionStartMs,

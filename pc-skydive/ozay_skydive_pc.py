@@ -83,11 +83,19 @@ except Exception:
 
 APP_TITLE = "Özay Skydive"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
+MODEL_CHAIN: Tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-helium",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+)
+MODEL_SWITCH_DELAY_SEC = 0.60
 MAX_STEPS = 20
 PATIENT_SILENCE_SEC = 2.4
 CLIPBOARD_RESTORE_DELAY_SEC = 0.40
-CAPTURE_MAX_WIDTH = 1280
-CAPTURE_JPEG_QUALITY = 78
+CAPTURE_MAX_WIDTH = 720
+CAPTURE_JPEG_QUALITY = 72
 INPUT_HINT_TR = "Komut yaz..."
 TRANSPARENT_COLOR_KEY = "#010203"
 
@@ -743,6 +751,8 @@ class AgentAction:
     thought: str = ""
     step_label: str = ""
     annotations: List[ScreenAnnotation] = field(default_factory=list)
+    expected_screen: str = ""
+    progress: str = ""
 
 
 def extract_first_json_object(raw: str) -> str:
@@ -936,6 +946,32 @@ class AgentActionParser:
 
         step_label = cls._opt_str(obj, params, "step_label", "stepLabel", "speak", default="")
         thought = cls._opt_str(obj, params, "thought", default="")
+        expected_screen = cls._opt_str(obj, params, "expected_screen", "expectedScreen", default="")
+        raw_progress = TurkishText.fold_tr_words(
+            cls._opt_str(obj, params, "progress", "goal_progress", "goalProgress", default="")
+        )
+        progress_map = {
+            "yaklasiyor": "yaklasiyor",
+            "ilerliyor": "yaklasiyor",
+            "progress": "yaklasiyor",
+            "improving": "yaklasiyor",
+            "closer": "yaklasiyor",
+            "ayni": "ayni",
+            "sabit": "ayni",
+            "stalled": "ayni",
+            "same": "ayni",
+            "unchanged": "ayni",
+            "uzaklasti": "uzaklasti",
+            "geriledi": "uzaklasti",
+            "yanlis": "uzaklasti",
+            "wrong": "uzaklasti",
+            "regressed": "uzaklasti",
+            "tamamlandi": "tamamlandi",
+            "bitti": "tamamlandi",
+            "done": "tamamlandi",
+            "completed": "tamamlandi",
+        }
+        normalized_progress = progress_map.get(raw_progress, raw_progress)
 
         return AgentAction(
             action=action_name,
@@ -962,6 +998,8 @@ class AgentActionParser:
             thought=thought,
             step_label=step_label,
             annotations=annotations,
+            expected_screen=expected_screen,
+            progress=normalized_progress,
         )
 
 
@@ -1069,8 +1107,449 @@ class RetryExecutor:
             return AgentActionParser.parse_strict(raw_retry)
 
 
+class FatalApiError(RuntimeError):
+    """Tekrar denenmemesi / başka modele geçilmemesi gereken kalıcı API hatası (ör. 401/403)."""
+
+
+class AgentAbortedError(RuntimeError):
+    """Kullanıcı görevi durdurduğunda beklemeyi ve zinciri kesmek için kullanılır."""
+
+
+def build_model_chain(preferred_model: Optional[str] = None) -> List[str]:
+    chain: List[str] = []
+    cleaned = sanitize_model(preferred_model)
+    if cleaned and cleaned not in chain:
+        chain.append(cleaned)
+    for m in MODEL_CHAIN:
+        if m not in chain:
+            chain.append(m)
+    return chain
+
+
+def extract_short_server_error(raw_body: str, fallback: str = "Sunucu hatası") -> str:
+    clean_fallback = re.sub(r"\s+", " ", (fallback or "Sunucu hatası")).strip()[:140]
+    trimmed = (raw_body or "").strip()
+    if not trimmed:
+        return clean_fallback
+    from_json = ""
+    try:
+        parsed = json.loads(trimmed)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                from_json = str(err.get("message") or "").strip()
+            elif parsed.get("message"):
+                from_json = str(parsed.get("message") or "").strip()
+    except Exception:
+        pass
+    candidate = re.sub(r"\s+", " ", from_json or trimmed).strip()[:140]
+    return candidate or clean_fallback
+
+
+class ModelChainSession:
+    """Görev boyunca çalışan modeli yapışkan (sticky) tutan ücretsiz model zinciri oturumu."""
+
+    def __init__(self, models: Optional[Sequence[str]] = None) -> None:
+        items = list(models or MODEL_CHAIN)
+        if not items:
+            raise ValueError("Model zinciri boş olamaz.")
+        self.models: List[str] = items
+        self.active_index: int = 0
+
+    @property
+    def current_model(self) -> str:
+        safe_idx = max(0, min(len(self.models) - 1, self.active_index))
+        return self.models[safe_idx]
+
+    @property
+    def is_using_fallback(self) -> bool:
+        return self.active_index > 0
+
+    def reset(self) -> None:
+        self.active_index = 0
+
+    def pin_index(self, idx: int) -> None:
+        if 0 <= idx < len(self.models):
+            self.active_index = idx
+
+    def candidate_indices(self) -> List[int]:
+        safe_idx = max(0, min(len(self.models) - 1, self.active_index))
+        return list(range(safe_idx, len(self.models))) + list(range(0, safe_idx))
+
+
+class ModelChainExecutor:
+    """503/5xx/429/404/timeout hatalarında ekrana dokunmadan 600 ms bekleyip sıradaki modele geçer."""
+
+    @staticmethod
+    def _sleep_interruptibly(
+        delay_sec: float,
+        sleep_fn: Callable[[float], None],
+        should_abort: Optional[Callable[[], bool]],
+    ) -> None:
+        remaining = max(0.0, float(delay_sec))
+        while remaining > 0.0:
+            if should_abort and should_abort():
+                raise AgentAbortedError("Durduruldu")
+            slice_sec = min(0.05, remaining)
+            sleep_fn(slice_sec)
+            remaining -= slice_sec
+        if should_abort and should_abort():
+            raise AgentAbortedError("Durduruldu")
+
+    @staticmethod
+    def execute(
+        session: ModelChainSession,
+        call_model: Callable[[str, Optional[str]], str],
+        switch_delay_sec: float = MODEL_SWITCH_DELAY_SEC,
+        max_json_retries: int = 1,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        should_abort: Optional[Callable[[], bool]] = None,
+        on_model_switch: Optional[Callable[[str, Optional[int]], None]] = None,
+        on_retry_status: Optional[Callable[[str], None]] = None,
+        parse_action: Callable[[str], AgentAction] = AgentActionParser.parse_strict,
+    ) -> AgentAction:
+        candidates = session.candidate_indices()
+        last_status_code = 0
+        last_error_detail = ""
+        all_quota_429 = True
+
+        for idx_pos, model_idx in enumerate(candidates):
+            if should_abort and should_abort():
+                raise AgentAbortedError("Durduruldu")
+            model_name = session.models[model_idx]
+
+            for json_attempt in range(max_json_retries + 1):
+                if should_abort and should_abort():
+                    raise AgentAbortedError("Durduruldu")
+                hint = None if json_attempt == 0 else (
+                    "Önceki yanıtın geçerli JSON değildi. Hiçbir açıklama veya markdown eklemeden "
+                    "yalnızca geçerli tek bir JSON nesnesi döndür: "
+                    '{"plan":[...],"thought":"...","expected_screen":"...","progress":"yaklasiyor","step_label":"...","action":"...","params":{...}}'
+                )
+                try:
+                    raw = call_model(model_name, hint)
+                except (AgentAbortedError, FatalApiError):
+                    raise
+                except HttpRetryableError as exc:
+                    if should_abort and should_abort():
+                        raise AgentAbortedError("Durduruldu")
+                    code = int(exc.status_code)
+                    detail = extract_short_server_error(str(exc), f"HTTP {code}")
+                    if code != 429 and not (500 <= code <= 599) and code != 404:
+                        raise FatalApiError(f"Sunucu yanıt vermedi (HTTP {code}): {detail}") from exc
+                    last_status_code = code
+                    last_error_detail = detail
+                    if code != 429:
+                        all_quota_429 = False
+                    if idx_pos < len(candidates) - 1:
+                        next_model = session.models[candidates[idx_pos + 1]]
+                        if on_model_switch:
+                            on_model_switch(next_model, code)
+                        ModelChainExecutor._sleep_interruptibly(switch_delay_sec, sleep_fn, should_abort)
+                    break
+                except (TimeoutError, OSError, urllib.error.URLError) as exc:
+                    if should_abort and should_abort():
+                        raise AgentAbortedError("Durduruldu")
+                    all_quota_429 = False
+                    last_error_detail = extract_short_server_error(str(exc), "Bağlantı zaman aşımı")
+                    if idx_pos < len(candidates) - 1:
+                        next_model = session.models[candidates[idx_pos + 1]]
+                        if on_model_switch:
+                            on_model_switch(next_model, None)
+                        ModelChainExecutor._sleep_interruptibly(switch_delay_sec, sleep_fn, should_abort)
+                    break
+
+                try:
+                    action = parse_action(raw)
+                    session.pin_index(model_idx)
+                    return action
+                except Exception as exc:
+                    if should_abort and should_abort():
+                        raise AgentAbortedError("Durduruldu")
+                    if json_attempt < max_json_retries:
+                        if on_retry_status:
+                            on_retry_status("Yanıt biçimi düzeltiliyor...")
+                    else:
+                        raise RuntimeError("Yapay zeka geçerli JSON yanıtı üretemedi.") from exc
+
+        short_detail = last_error_detail or "Sunucu yanıt vermedi"
+        if all_quota_429 and last_status_code == 429:
+            raise RuntimeError(f"Tüm modeller kota sınırında (HTTP 429): {short_detail}")
+        if last_status_code > 0:
+            raise RuntimeError(f"Tüm modeller yanıt vermedi (HTTP {last_status_code}): {short_detail}")
+        raise RuntimeError(f"Tüm modeller yanıt vermedi (Ağ/Zaman aşımı): {short_detail}")
+
+
+@dataclass
+class DesktopObstacleContext:
+    needs_direct_handoff: bool
+    code: str
+    message: str
+
+
+class DesktopObstacleDetector:
+    _UAC_KEYWORDS = (
+        "windows guvenligi",
+        "windows security",
+        "kullanici hesabi denetimi",
+        "user account control",
+    )
+    _AUTH_KEYWORDS = (
+        "oturum ac",
+        "sign in",
+        "log in",
+        "login",
+        "captcha",
+        "recaptcha",
+        "hcaptcha",
+        "parola",
+        "sifre",
+        "password",
+        "dogrulama",
+        "verification",
+        "2fa",
+        "otp",
+    )
+
+    @classmethod
+    def detect_window_context(cls, window_title: str) -> Optional[DesktopObstacleContext]:
+        folded = TurkishText.fold_tr_words(window_title or "")
+        if not folded:
+            return None
+        if any(k in folded for k in cls._UAC_KEYWORDS):
+            return DesktopObstacleContext(
+                needs_direct_handoff=True,
+                code="uac_security",
+                message="🔐 Windows güvenlik / UAC penceresi algılandı. İşlemi tamamlayıp 'Devam Et'e bas.",
+            )
+        if any(k in folded for k in cls._AUTH_KEYWORDS):
+            return DesktopObstacleContext(
+                needs_direct_handoff=False,
+                code="auth_or_captcha",
+                message=(
+                    "Güvenlik/Oturum Penceresi İpucu: Aktif pencere başlığı şifre, 2FA, oturum açma veya "
+                    "CAPTCHA içeriyor olabilir. Rastgele tıklama yapma; şifre/CAPTCHA gerekiyorsa ask_user ile kullanıcıya devret."
+                ),
+            )
+        return None
+
+
+@dataclass
+class DesktopNavDecision:
+    allowed: bool
+    warning_for_prompt: Optional[str] = None
+    log_note: Optional[str] = None
+
+
+class DesktopNavigationGuard:
+    """Açık uygulamaya tekrar open_app çağırmayı ve çık-gir döngüsünü engeller."""
+
+    _APP_TITLE_HINTS: Dict[str, Tuple[str, ...]] = {
+        "not defteri": ("notepad", "not defteri"),
+        "notepad": ("notepad", "not defteri"),
+        "hesap makinesi": ("calculator", "hesap makinesi"),
+        "calculator": ("calculator", "hesap makinesi"),
+        "chrome": ("google chrome", "chrome"),
+        "edge": ("microsoft edge", "edge"),
+        "ayarlar": ("settings", "ayarlar"),
+        "settings": ("settings", "ayarlar"),
+        "dosya gezgini": ("file explorer", "dosya gezgini", "explorer"),
+        "explorer": ("file explorer", "dosya gezgini", "explorer"),
+        "spotify": ("spotify",),
+        "whatsapp": ("whatsapp",),
+        "telegram": ("telegram",),
+        "discord": ("discord",),
+    }
+
+    def __init__(self) -> None:
+        self._open_counts: Dict[str, int] = {}
+
+    def _window_matches_app(self, requested_app: str, window_title: str) -> bool:
+        req = TurkishText.fold_tr_words(requested_app)
+        win = TurkishText.fold_tr_words(window_title)
+        if not req or not win:
+            return False
+        for key, hints in self._APP_TITLE_HINTS.items():
+            if key in req or req in key:
+                if any(h in win for h in hints):
+                    return True
+        return len(req) >= 4 and req in win
+
+    def evaluate_open_app(self, requested_app: str, window_title: str) -> DesktopNavDecision:
+        key = TurkishText.fold_tr_words(requested_app)
+        if not key:
+            return DesktopNavDecision(allowed=True)
+        if self._window_matches_app(requested_app, window_title):
+            return DesktopNavDecision(
+                allowed=False,
+                warning_for_prompt=(
+                    f"UYARI: '{requested_app}' zaten ön planda ('{window_title[:40]}')! "
+                    "Aynı uygulamayı tekrar open_app ile açma; mevcut penceredeki öğeye tıkla veya Ctrl+F/Ctrl+L kullan."
+                ),
+                log_note=f"{key} zaten ön planda",
+            )
+        count = self._open_counts.get(key, 0)
+        if count >= 2:
+            return DesktopNavDecision(
+                allowed=False,
+                warning_for_prompt=(
+                    f"UYARI: '{requested_app}' bu görevde zaten {count} kez açıldı; çık-gir döngüsünü önlemek için tekrar open_app engellendi."
+                ),
+                log_note=f"{key} {count}x açıldı",
+            )
+        return DesktopNavDecision(allowed=True)
+
+    def record_open_app(self, requested_app: str) -> None:
+        key = TurkishText.fold_tr_words(requested_app)
+        if key:
+            self._open_counts[key] = self._open_counts.get(key, 0) + 1
+
+    def reset_on_user_steering(self) -> None:
+        self._open_counts.clear()
+
+
+@dataclass
+class DesktopRecoveryDecision:
+    allow_execution: bool
+    warning_for_prompt: Optional[str] = None
+    escalate_to_handoff: bool = False
+    log_note: Optional[str] = None
+
+
+class DesktopRecoveryPlanner:
+    """Masaüstü kademeli kurtarma (Loop Breaker + Reflection + Salınım Tespiti)."""
+
+    _EXEMPT_ACTIONS = {"done", "ask_user", "annotate_screen", "clear_annotations"}
+
+    def __init__(self) -> None:
+        self.last_expected_screen: str = ""
+        self.last_executed_action: str = ""
+        self.no_progress_streak: int = 0
+        self.blocked_on_current_screen: int = 0
+        self._recent_sigs: List[str] = []
+        self._screen_action_counts: Dict[str, int] = {}
+
+    def observe_new_screen(self, screen_sig: str, screen_changed: bool, previous_progress: str) -> None:
+        self._recent_sigs.append(screen_sig)
+        if len(self._recent_sigs) > 6:
+            self._recent_sigs = self._recent_sigs[-6:]
+
+        norm_prog = TurkishText.fold_tr_words(previous_progress or "")
+        if not screen_changed or norm_prog in {"ayni", "uzaklasti"}:
+            self.no_progress_streak += 1
+        else:
+            self.no_progress_streak = 0
+
+        if screen_changed:
+            self.blocked_on_current_screen = 0
+
+    def has_ping_pong_oscillation(self) -> bool:
+        if len(self._recent_sigs) < 4:
+            return False
+        s1, s2, s3, s4 = self._recent_sigs[-4:]
+        return s1 != s2 and s1 == s3 and s2 == s4
+
+    def _build_tier_hint(self, unchanged_count: int) -> Optional[str]:
+        if unchanged_count >= 3 or self.no_progress_streak >= 4:
+            return (
+                f"KRİZ KURTARMA (Katman 3 - Devir): {unchanged_count} adımdır ekran değişmedi / ilerleme yok. "
+                "Popup için Esc, arama için Ctrl+F/Ctrl+L işe yaramıyorsa ask_user ile kullanıcıya devret."
+            )
+        if unchanged_count >= 2 or self.no_progress_streak >= 2:
+            return (
+                "KRİZ KURTARMA (Katman 2 - Strateji Değişimi): Önceki yöntem ilerlemiyor. "
+                "Popup/diyalog için Esc, tarayıcı/belgede arama için Ctrl+F veya Ctrl+L, liste için scroll dene."
+            )
+        if unchanged_count == 1:
+            if self.last_executed_action == "click":
+                return (
+                    "KURTARMA (Katman 1 - Yöntem Değiştir): click ekranı değiştirmedi; "
+                    "double_click, hafif kaydırılmış koordinat, Esc (popup varsa) veya Ctrl+F/Ctrl+L dene."
+                )
+            if self.last_executed_action == "type_text":
+                return (
+                    "KURTARMA (Katman 1 - Yöntem Değiştir): type_text ekranı değiştirmedi; "
+                    "önce click_and_type ile kutuya odaklan."
+                )
+            return (
+                "KURTARMA (Katman 1 - Yöntem Değiştir): Son aksiyon ekranı değiştirmedi; "
+                "aynı adımı tekrarlamak yerine alternatif yöntem veya kısayol dene."
+            )
+        return None
+
+    def build_prompt_recovery_context(
+        self,
+        unchanged_count: int,
+        obstacle_hint: Optional[str] = None,
+    ) -> Optional[str]:
+        parts: List[str] = []
+        if self.last_expected_screen:
+            parts.append(
+                f"Önceki Beklenen Ekran (expected_screen): '{self.last_expected_screen}' -> "
+                "Gerçek ekranla (actual_screen) karşılaştır; uyuşmuyorsa uygulamadan çık-gir yapmadan toparla."
+            )
+        if obstacle_hint:
+            parts.append(obstacle_hint)
+        if self.has_ping_pong_oscillation():
+            parts.append(
+                "KRİZ KURTARMA (Salınım Döngüsü): İki ekran arasında gidip geliyorsun! "
+                "Aynı geçişi tekrarlama; Esc, Ctrl+F/Ctrl+L veya farklı menü yoluna geç."
+            )
+        tier = self._build_tier_hint(unchanged_count)
+        if tier:
+            parts.append(tier)
+        return "\n".join(parts) if parts else None
+
+    def evaluate_before_execution(
+        self,
+        screen_sig: str,
+        action_name: str,
+        action_sig: str,
+        unchanged_count: int,
+    ) -> DesktopRecoveryDecision:
+        norm = (action_name or "").strip().lower()
+        if norm in self._EXEMPT_ACTIONS:
+            return DesktopRecoveryDecision(allow_execution=True)
+
+        key = f"{screen_sig}||{action_sig}"
+        prior = self._screen_action_counts.get(key, 0)
+        should_block = prior >= 2 or (unchanged_count >= 1 and prior >= 1 and norm != "wait")
+        if not should_block:
+            return DesktopRecoveryDecision(allow_execution=True)
+
+        self.blocked_on_current_screen += 1
+        escalate = self.blocked_on_current_screen >= 2 or unchanged_count >= 3
+        warning = self._build_tier_hint(max(unchanged_count, 3 if escalate else 1))
+        note = "aynı ekran+aksiyon 2+ kez denendi" if prior >= 2 else "değişmeyen ekranda tekrar aksiyon engellendi"
+        return DesktopRecoveryDecision(
+            allow_execution=False,
+            warning_for_prompt=warning,
+            escalate_to_handoff=escalate,
+            log_note=note,
+        )
+
+    def record_executed(
+        self,
+        screen_sig: str,
+        action_name: str,
+        action_sig: str,
+        expected_screen: str,
+    ) -> None:
+        key = f"{screen_sig}||{action_sig}"
+        self._screen_action_counts[key] = self._screen_action_counts.get(key, 0) + 1
+        self.last_executed_action = (action_name or "").strip().lower()
+        self.last_expected_screen = (expected_screen or "").strip()
+
+    def reset_on_user_steering_or_handoff(self) -> None:
+        self.no_progress_streak = 0
+        self.blocked_on_current_screen = 0
+        self._recent_sigs.clear()
+        self._screen_action_counts.clear()
+        self.last_expected_screen = ""
+
+
 # ---------------------------------------------------------------------------
-# Gemini Desktop İstemcisi (Think -> Plan -> Act -> Verify)
+# Gemini Desktop İstemcisi (Think -> Plan -> Act -> Verify + Model Chain)
 # ---------------------------------------------------------------------------
 
 SYSTEM_PROMPT = """Sen Özay Skydive adlı Windows PC ekran kontrol ve öğretici ajanısın.
@@ -1080,6 +1559,8 @@ Her adımda ekran görüntüsünü analiz edip Think -> Plan -> Act -> Verify d�
 {
   "plan": ["Adım 1...", "Adım 2..."],
   "thought": "Ekranda ne görüyorum, önceki adım oldu mu, en doğru sonraki adım ne?",
+  "expected_screen": "Bu aksiyondan sonra beklenen ekran / sonuç",
+  "progress": "yaklasiyor|ayni|uzaklasti|tamamlandi",
   "step_label": "Pill üzerinde gösterilecek kısa Türkçe durum",
   "action": "aksiyon_adi",
   "params": {}
@@ -1109,17 +1590,22 @@ DESTEKLENEN AKSİYONLAR:
 - done: {"step_label": "Kısa Türkçe sonuç özeti"}
 
 KESİN KURALLAR:
-1) Gerçek doğrulama: Hedef ekranda gerçekten oluşmadan done dönme.
+1) Gerçek doğrulama (Completion Gate): Hedef ekranda gerçekten doğrulanmadan asla done dönme.
 2) Güvenlik: Mesaj/e-posta gönderme, dosya silme, ödeme veya kritik onay butonlarına basmadan önce params.confirm_required=true ve params.confirm_text="Açık Türkçe onay sorusu" ekle.
 3) Öğretici Mod: Kullanıcı "bana göster", "nasıl yapılır", "nereden açılır", "işaretle", "öğret" derse hedefe KENDİN TIKLAMA; ilgili ekrana kadar git, annotate_screen ile daire/ok/vurgu/açıklama balonu çiz ve ardından done dön ki çizim ekranda kalsın. Kullanıcı renk isterse text_color, bg_color ve color alanlarını ayarla.
 4) Çalışırken Araya Girme: "Kullanıcının Canlı Yönlendirmesi" geldiyse görevi sıfırlamadan yeni talimatı aktif plana entegre et.
 5) Kendini düzeltme: Kullanıcı "ahh, pardon, yok, hayır, dur, vazgeçtim, değil" derse yalnızca son düzeltilmiş isteği uygula.
 6) Takılma koruması: Ekran değişmedi uyarısı gelirse aynı aksiyonu tekrarlama; farklı koordinat, kaydırma veya kısayol dene.
+7) Popup / Reklam Kurtarma: Beklenmedik popup, reklam, çerez veya modal çıkarsa önce Escape veya kapat/atla butonunu dene.
+8) Kademeli Krizden Çıkma (Loop Breaker): click ekranı değiştirmediyse aynı yeri tekrar tıklama; double_click, kaydırılmış koordinat, Ctrl+F/Ctrl+L arama veya scroll dene; hala ilerleme yoksa ask_user ile kullanıcıya devret.
+9) expected_screen vs actual_screen & Çık-Gir Engeli: Her adımda expected_screen ve progress (yaklasiyor|ayni|uzaklasti|tamamlandi) doldur. Sonraki turda önceki beklentiyi gerçek ekranla karşılaştır; yanlış ekrandaysan açık uygulamayı tekrar open_app ile açmadan içeriden toparla.
+10) Çözülemeyen Engel Devri (Takeover Handoff): CAPTCHA, şifre, 2FA/OTP, UAC/Windows Güvenliği penceresi veya belirsiz seçim çıkarsa asla tahmin yürütme; ask_user ile kontrolü kullanıcıya devret ve kullanıcı tamamlayınca aynı görevden devam et.
+11) Klavye Kısayolları Önceliği: Aranan metin veya sayfa yoksa sonsuz kaydırmak yerine Ctrl+F (sayfa içi bul) veya Ctrl+L (adres çubuğu) kullan.
 """
 
 
 def capture_screen_jpeg_in_memory(bounds: Tuple[int, int, int, int]) -> Tuple[bytes, str]:
-    """Ekranı RAM içinde yakalar, JPEG bytes ve 16x16 görsel hash döndürür (diske yazmaz)."""
+    """Ekranı RAM içinde yakalar, max 720px JPEG (%72) bytes ve 16x16 görsel hash döndürür (diske yazmaz)."""
     if _mss is None or Image is None:
         raise RuntimeError("Ekran yakalama için 'mss' ve 'Pillow' paketleri gerekli.")
     left, top, width, height = bounds
@@ -1147,6 +1633,10 @@ def capture_screen_jpeg_in_memory(bounds: Tuple[int, int, int, int]) -> Tuple[by
 class GeminiDesktopClient:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
+        self.model_session = ModelChainSession(build_model_chain(config.model))
+
+    def reset_model_session(self) -> None:
+        self.model_session = ModelChainSession(build_model_chain(self.config.model))
 
     def _build_prompt(
         self,
@@ -1159,6 +1649,7 @@ class GeminiDesktopClient:
         steering_instructions: Sequence[str],
         active_annotations: int,
         stuck_warning: Optional[str],
+        recovery_hint: Optional[str],
         json_repair_hint: Optional[str],
     ) -> str:
         lines = [
@@ -1181,15 +1672,17 @@ class GeminiDesktopClient:
                 lines.append(f"  - {item}")
         if stuck_warning:
             lines.append(stuck_warning)
+        if recovery_hint:
+            lines.append(recovery_hint)
         if json_repair_hint:
             lines.append(json_repair_hint)
         return "\n".join(lines)
 
-    def _post_gemini(self, payload: Dict[str, Any]) -> str:
+    def _post_gemini(self, payload: Dict[str, Any], model_name: Optional[str] = None) -> str:
         api_key = self.config.api_key.strip()
         if not api_key:
-            raise RuntimeError("API anahtarı eksik. Ayarlardan (⚙) anahtarınızı girin.")
-        model = sanitize_model(self.config.model)
+            raise FatalApiError("API anahtarı eksik. Ayarlardan (⚙) anahtarınızı girin.")
+        model = sanitize_model(model_name or self.model_session.current_model)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
@@ -1222,18 +1715,27 @@ class GeminiDesktopClient:
                 status = int(exc.code)
                 text = exc.read().decode("utf-8", errors="replace")
 
-        if status == 429 or 500 <= status <= 599:
-            raise HttpRetryableError(status, text[:240])
+        if status == 429 or 500 <= status <= 599 or status == 404:
+            detail = extract_short_server_error(text, f"HTTP {status}")
+            raise HttpRetryableError(status, detail)
+        if status in (401, 403):
+            detail = extract_short_server_error(text, "Yetkisiz istek")
+            raise FatalApiError(f"API anahtarı reddedildi veya yetkisiz (HTTP {status}): {detail}")
         if status >= 400:
-            try:
-                err_msg = json.loads(text).get("error", {}).get("message", "")
-            except Exception:
-                err_msg = text[:200]
-            if status in (401, 403):
-                raise RuntimeError("API anahtarı reddedildi veya yetkisiz (HTTP 401/403).")
-            raise RuntimeError(f"Gemini isteği başarısız (HTTP {status}): {err_msg}")
+            detail = extract_short_server_error(text, f"HTTP {status}")
+            raise FatalApiError(f"Gemini isteği başarısız (HTTP {status}): {detail}")
 
         data = json.loads(text)
+        embedded_error = data.get("error")
+        if isinstance(embedded_error, dict):
+            err_code = int(embedded_error.get("code") or 0)
+            err_msg = extract_short_server_error(json.dumps(embedded_error, ensure_ascii=False), f"HTTP {err_code}")
+            if err_code == 429 or 500 <= err_code <= 599 or err_code == 404:
+                raise HttpRetryableError(err_code, err_msg)
+            if err_code in (401, 403):
+                raise FatalApiError(f"API anahtarı reddedildi veya yetkisiz (HTTP {err_code}): {err_msg}")
+            if err_code > 0:
+                raise FatalApiError(f"Gemini isteği başarısız (HTTP {err_code}): {err_msg}")
         candidates = data.get("candidates") or []
         if not candidates:
             raise RuntimeError("Gemini boş yanıt döndürdü.")
@@ -1255,10 +1757,14 @@ class GeminiDesktopClient:
         steering_instructions: Sequence[str],
         active_annotations: int,
         stuck_warning: Optional[str],
+        recovery_hint: Optional[str] = None,
+        should_abort: Optional[Callable[[], bool]] = None,
+        on_model_switch: Optional[Callable[[str, Optional[int]], None]] = None,
+        on_retry_status: Optional[Callable[[str], None]] = None,
     ) -> AgentAction:
         b64_img = base64.b64encode(jpeg_bytes).decode("ascii")
 
-        def _invoke(repair_hint: Optional[str]) -> str:
+        def _invoke(model_name: str, repair_hint: Optional[str]) -> str:
             prompt_text = self._build_prompt(
                 goal=goal,
                 step=step,
@@ -1269,6 +1775,7 @@ class GeminiDesktopClient:
                 steering_instructions=steering_instructions,
                 active_annotations=active_annotations,
                 stuck_warning=stuck_warning,
+                recovery_hint=recovery_hint,
                 json_repair_hint=repair_hint,
             )
             payload = {
@@ -1288,10 +1795,17 @@ class GeminiDesktopClient:
                     "responseMimeType": "application/json",
                 },
             }
-            return self._post_gemini(payload)
+            return self._post_gemini(payload, model_name=model_name)
 
         try:
-            return RetryExecutor.parse_with_json_repair(_invoke)
+            return ModelChainExecutor.execute(
+                session=self.model_session,
+                call_model=_invoke,
+                switch_delay_sec=MODEL_SWITCH_DELAY_SEC,
+                should_abort=should_abort,
+                on_model_switch=on_model_switch,
+                on_retry_status=on_retry_status,
+            )
         finally:
             del b64_img
 
@@ -1842,6 +2356,9 @@ class SkydivePillApp:
         self.steering_queue: "queue.Queue[str]" = queue.Queue()
         self.confirm_event = threading.Event()
         self.confirm_result = False
+        self.handoff_active = False
+        self.handoff_event = threading.Event()
+        self.handoff_answer: Optional[str] = None
         self._temp_shot_paths: List[str] = []
         self._drag_offset = (0, 0)
         self._listener_refs: List[Any] = []
@@ -1926,6 +2443,27 @@ class SkydivePillApp:
         tk.Button(
             self.confirm_frame, text="✕ İptal", bg="#B91C1C", fg="white", relief="flat",
             font=("Segoe UI", 9, "bold"), padx=10, pady=3, command=lambda: self._resolve_confirm(False),
+        ).pack(side="left", padx=(0, 6), pady=5)
+
+        # Kullanıcı Devir / Devam Çubuğu (varsayılan gizli)
+        self.handoff_frame = tk.Frame(self.main_frame, bg="#0F233A", highlightbackground="#38BDF8", highlightthickness=1)
+        self.lbl_handoff = tk.Label(
+            self.handoff_frame,
+            text="",
+            bg="#0F233A",
+            fg="#E0F2FE",
+            font=("Segoe UI", 9, "bold"),
+            wraplength=340,
+            justify="left",
+        )
+        self.lbl_handoff.pack(side="left", fill="x", expand=True, padx=8, pady=6)
+        tk.Button(
+            self.handoff_frame, text="▶ Devam Et", bg="#059669", fg="white", relief="flat",
+            font=("Segoe UI", 9, "bold"), padx=10, pady=3, command=lambda: self._resolve_handoff("devam"),
+        ).pack(side="left", padx=3, pady=5)
+        tk.Button(
+            self.handoff_frame, text="✕ İptal", bg="#B91C1C", fg="white", relief="flat",
+            font=("Segoe UI", 9, "bold"), padx=10, pady=3, command=lambda: self._resolve_handoff(None),
         ).pack(side="left", padx=(0, 6), pady=5)
 
         # Giriş Alanı (Çok satırlı, Ses <-> Yazı taslağı korur)
@@ -2143,7 +2681,10 @@ class SkydivePillApp:
 
     def _on_voice_captured(self, text: str) -> None:
         self._set_draft_text(text)
-        if self.is_running:
+        if self.handoff_active:
+            self._resolve_handoff(text)
+            self._set_draft_text("")
+        elif self.is_running:
             self._enqueue_steering(text)
             self._set_draft_text("")
         else:
@@ -2155,7 +2696,9 @@ class SkydivePillApp:
             return
         cmd = TurkishText.resolve_self_correction(raw)
         self._set_draft_text("")
-        if self.is_running:
+        if self.handoff_active:
+            self._resolve_handoff(cmd)
+        elif self.is_running:
             self._enqueue_steering(cmd)
         else:
             self.start_task(cmd)
@@ -2223,8 +2766,44 @@ class SkydivePillApp:
         self.confirm_result = approved
         self.confirm_event.set()
 
+    def _request_user_handoff(self, question: str) -> Optional[str]:
+        self.handoff_answer = None
+        self.handoff_event.clear()
+        self.handoff_active = True
+
+        def _show() -> None:
+            if self.is_collapsed:
+                self._toggle_collapse()
+            self.lbl_handoff.configure(text=question)
+            self.handoff_frame.pack(fill="x", padx=10, pady=(0, 6), before=self.input_row)
+            self.root.lift()
+            self._set_status("🔒 Devir bekleniyor — bitirince 'Devam Et'e bas", "#38BDF8")
+
+        self.root.after(0, _show)
+        try:
+            while not self.handoff_event.is_set():
+                if self.stop_event.is_set():
+                    return None
+                time.sleep(0.08)
+            return self.handoff_answer
+        finally:
+            self.handoff_active = False
+            self.root.after(0, self.handoff_frame.pack_forget)
+            self.takeover.reset()
+            cursor_xy = get_cursor_pos_win32()
+            if cursor_xy is not None:
+                self.takeover.mark_agent_move(cursor_xy, duration_sec=0.4)
+
+    def _resolve_handoff(self, answer: Optional[str]) -> None:
+        cleaned = (answer or "").strip() if answer is not None else None
+        self.handoff_answer = cleaned if cleaned else None
+        self.handoff_event.set()
+
     def stop_task(self, reason: str = "⏹ Görev durduruldu.", clear_overlay: bool = False) -> None:
         self.stop_event.set()
+        self.handoff_active = False
+        self.handoff_answer = None
+        self.handoff_event.set()
         self.voice.cancel()
         self.confirm_event.set()
         if clear_overlay:
@@ -2236,6 +2815,8 @@ class SkydivePillApp:
             self._open_settings_dialog()
             return
         self.stop_event.clear()
+        self.handoff_active = False
+        self.handoff_event.clear()
         self.takeover.reset()
         self.double_esc.reset()
         while not self.steering_queue.empty():
@@ -2256,10 +2837,17 @@ class SkydivePillApp:
                 self._set_status(f"✓ {local_msg}", "#34D399")
                 return
 
+            self.client.reset_model_session()
             loop_guard = LoopGuard()
+            nav_guard = DesktopNavigationGuard()
+            recovery = DesktopRecoveryPlanner()
+            handed_off_sigs = set()
             current_plan: List[str] = []
             completed_steps: List[str] = []
             last_action_desc = ""
+            pending_extra_warning: Optional[str] = None
+            prev_screen_sig: Optional[str] = None
+            last_progress = ""
 
             for step in range(1, MAX_STEPS + 1):
                 if self.stop_event.is_set():
@@ -2274,16 +2862,28 @@ class SkydivePillApp:
                         break
                 if steerings:
                     loop_guard.reset_on_user_steering()
+                    nav_guard.reset_on_user_steering()
+                    recovery.reset_on_user_steering_or_handoff()
+                    handed_off_sigs.clear()
+                    prev_screen_sig = None
+                    last_progress = ""
+                    pending_extra_warning = None
 
                 # Fiziksel fare/klavye devralma kontrolü
-                cursor_xy = get_cursor_pos_win32()
-                if cursor_xy is not None:
-                    reason = self.takeover.check_mouse_position(cursor_xy)
-                    if reason:
-                        self.stop_task(reason)
-                        return
+                if not self.handoff_active:
+                    cursor_xy = get_cursor_pos_win32()
+                    if cursor_xy is not None:
+                        reason = self.takeover.check_mouse_position(cursor_xy)
+                        if reason:
+                            self.stop_task(reason)
+                            return
 
-                self._set_status(f"Adım {step}/{MAX_STEPS} · Ekran inceleniyor...", "#38BDF8")
+                backup_suffix = (
+                    f" · Yedek model: {self.client.model_session.current_model}"
+                    if self.client.model_session.is_using_fallback
+                    else ""
+                )
+                self._set_status(f"Adım {step}/{MAX_STEPS} · Ekran inceleniyor{backup_suffix}...", "#38BDF8")
                 self._set_overlays_visible_sync(False)
                 try:
                     jpeg_bytes, visual_hash = capture_screen_jpeg_in_memory(get_virtual_screen_bounds())
@@ -2293,9 +2893,42 @@ class SkydivePillApp:
                 if self.stop_event.is_set():
                     return
 
-                loop_guard.observe_screen(visual_hash)
-                stuck_warning = loop_guard.build_stuck_warning(last_action_desc)
                 win_title = get_foreground_window_title()
+                screen_sig = f"{win_title}|{visual_hash}"
+                screen_changed = prev_screen_sig is None or prev_screen_sig != screen_sig
+                prev_screen_sig = screen_sig
+
+                loop_guard.observe_screen(screen_sig)
+                recovery.observe_new_screen(screen_sig, screen_changed, last_progress)
+
+                obs_ctx = DesktopObstacleDetector.detect_window_context(win_title)
+                if obs_ctx and obs_ctx.needs_direct_handoff and screen_sig not in handed_off_sigs:
+                    del jpeg_bytes
+                    handed_off_sigs.add(screen_sig)
+                    ans = self._request_user_handoff(obs_ctx.message)
+                    if ans is None:
+                        self._set_status("✕ İşlem iptal edildi.", "#FB7185")
+                        return
+                    completed_steps.append(f"Adım {step}: kullanıcı engeli ({obs_ctx.code}) tamamladı -> '{ans}'")
+                    loop_guard.reset_on_user_steering()
+                    nav_guard.reset_on_user_steering()
+                    recovery.reset_on_user_steering_or_handoff()
+                    prev_screen_sig = None
+                    last_progress = ""
+                    continue
+
+                stuck_warning = loop_guard.build_stuck_warning(last_action_desc)
+                recovery_hint = recovery.build_prompt_recovery_context(
+                    unchanged_count=loop_guard.unchanged_count,
+                    obstacle_hint=(obs_ctx.message if obs_ctx and not obs_ctx.needs_direct_handoff else None),
+                )
+                if pending_extra_warning:
+                    recovery_hint = "\n".join(filter(None, [recovery_hint, pending_extra_warning]))
+                    pending_extra_warning = None
+
+                def _on_model_switch(next_model: str, status_code: Optional[int]) -> None:
+                    code_tag = f" (HTTP {status_code})" if status_code else ""
+                    self._set_status(f"🔄 Yedek model: {next_model}{code_tag}", "#FBBF24")
 
                 action = self.client.request_next_action(
                     goal=goal,
@@ -2308,8 +2941,13 @@ class SkydivePillApp:
                     steering_instructions=steerings,
                     active_annotations=self.overlay.active_count,
                     stuck_warning=stuck_warning,
+                    recovery_hint=recovery_hint,
+                    should_abort=self.stop_event.is_set,
+                    on_model_switch=_on_model_switch,
+                    on_retry_status=lambda msg: self._set_status(f"⏳ {msg}", "#FBBF24"),
                 )
                 del jpeg_bytes
+                last_progress = action.progress
 
                 if action.plan:
                     current_plan = action.plan
@@ -2323,14 +2961,55 @@ class SkydivePillApp:
                     return
 
                 if action.action == "ask_user":
-                    q = action.question or action.step_label or "Devam etmek için bilgi gerekiyor."
-                    self._set_status(f"❓ {q}", "#FBBF24")
-                    return
+                    q = action.question or action.step_label or "İşlemi tamamlayıp 'Devam Et'e bas."
+                    ans = self._request_user_handoff(f"❓ {q}")
+                    if ans is None:
+                        self._set_status("✕ İşlem iptal edildi.", "#FB7185")
+                        return
+                    completed_steps.append(f"Adım {step}: ask_user -> kullanıcı yanıtı: '{ans}'")
+                    loop_guard.reset_on_user_steering()
+                    recovery.reset_on_user_steering_or_handoff()
+                    prev_screen_sig = None
+                    last_progress = ""
+                    continue
 
-                action_sig = f"{action.action}:{action.x}:{action.y}:{action.text[:24]}"
+                if action.action == "open_app":
+                    nav_dec = nav_guard.evaluate_open_app(action.app, win_title)
+                    if not nav_dec.allowed:
+                        completed_steps.append(f"Adım {step}: open_app({action.app}) engellendi ({nav_dec.log_note})")
+                        pending_extra_warning = nav_dec.warning_for_prompt
+                        continue
+
+                action_sig = f"{action.action}:{action.x // 15}:{action.y // 15}:{action.app}:{action.text[:24]}"
+                rec_dec = recovery.evaluate_before_execution(
+                    screen_sig=screen_sig,
+                    action_name=action.action,
+                    action_sig=action_sig,
+                    unchanged_count=loop_guard.unchanged_count,
+                )
+                if not rec_dec.allow_execution:
+                    completed_steps.append(f"Adım {step}: {action.action} engellendi ({rec_dec.log_note})")
+                    if rec_dec.escalate_to_handoff:
+                        ans = self._request_user_handoff(
+                            "⚠ Ekran değişmediği için durakladım. Engeli geçip 'Devam Et'e basabilir veya yeni komut yazabilirsin."
+                        )
+                        if ans is None:
+                            self._set_status("✕ İşlem iptal edildi.", "#FB7185")
+                            return
+                        completed_steps.append(f"Adım {step}: kullanıcı takılma devrini tamamladı -> '{ans}'")
+                        loop_guard.reset_on_user_steering()
+                        nav_guard.reset_on_user_steering()
+                        recovery.reset_on_user_steering_or_handoff()
+                        prev_screen_sig = None
+                        last_progress = ""
+                        continue
+                    pending_extra_warning = rec_dec.warning_for_prompt
+                    continue
+
                 if loop_guard.should_block_repeated_action(action_sig):
                     last_action_desc = f"Engellendi ({action.action})"
                     completed_steps.append(f"Adım {step}: Aynı aksiyon tekrarlanmadı.")
+                    pending_extra_warning = "UYARI: Aynı aksiyon ekranı değiştirmedi; farklı koordinat, Esc, Ctrl+F/Ctrl+L veya scroll dene."
                     continue
 
                 # Zorunlu hassas işlem onayı
@@ -2343,10 +3022,13 @@ class SkydivePillApp:
 
                 speed = ActionSpeedProfile.from_key(self.config.action_speed)
                 pill_label = action.step_label or action.action
-                self._set_status(f"Adım {step}/{MAX_STEPS} · {pill_label}", "#34D399")
+                self._set_status(f"Adım {step}/{MAX_STEPS} · {pill_label}{backup_suffix}", "#34D399")
 
                 result_note = self.executor.execute(action, speed)
                 loop_guard.record_action(action_sig)
+                if action.action == "open_app":
+                    nav_guard.record_open_app(action.app)
+                recovery.record_executed(screen_sig, action.action, action_sig, action.expected_screen)
                 last_action_desc = f"{action.action} ({result_note})"
                 completed_steps.append(f"Adım {step}: {result_note}")
 
@@ -2358,9 +3040,12 @@ class SkydivePillApp:
                     time.sleep(0.08)
 
             self._set_status("Adım sınırına ulaşıldı (20/20).", "#FBBF24")
+        except AgentAbortedError:
+            return
         except Exception as exc:
-            self._set_status(f"⚠ {str(exc)[:90]}", "#FB7185")
+            self._set_status(f"⚠ {str(exc)[:110]}", "#FB7185")
         finally:
+            self.handoff_active = False
             self.is_running = False
             self._cleanup_privacy_artifacts()
 
@@ -2389,7 +3074,7 @@ class SkydivePillApp:
                     if self.is_running and self.double_esc.register_esc():
                         self.stop_task("🛑 Çift Esc — acil durduruldu.", clear_overlay=True)
                     return
-                if self.is_running:
+                if self.is_running and not self.handoff_active:
                     reason = self.takeover.register_physical_key()
                     if reason:
                         self.stop_task(reason)
@@ -2397,7 +3082,7 @@ class SkydivePillApp:
                 pass
 
         def _on_mouse_move(x: int, y: int) -> None:
-            if not self.is_running:
+            if not self.is_running or self.handoff_active:
                 return
             reason = self.takeover.check_mouse_position((int(x), int(y)))
             if reason:
@@ -2459,6 +3144,7 @@ class SkydivePillApp:
                 else:
                     self.cfg_mgr.save(self.config)
                 self.client.config = self.config
+                self.client.reset_model_session()
                 self._set_status("✓ Ayarlar kaydedildi.", "#34D399")
                 dlg.destroy()
             except ValueError as exc:
@@ -2677,6 +3363,136 @@ class SkydivePcSelfTests(unittest.TestCase):
             self.assertFalse(cfg.tts_enabled)
             self.assertEqual(cfg.action_speed, "normal")
             self.assertEqual(INPUT_HINT_TR, "Komut yaz...")
+
+    def test_model_chain_failover_sticky_and_compression_constants(self) -> None:
+        expected = (
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-helium",
+            "gemini-3.6-flash",
+            "gemini-3.1-flash-lite",
+        )
+        self.assertEqual(MODEL_CHAIN, expected)
+        self.assertEqual(tuple(build_model_chain("gemini-3.5-flash-lite")), expected)
+        self.assertEqual(tuple(build_model_chain("gemini-2.5-flash")), expected)
+        self.assertEqual(CAPTURE_MAX_WIDTH, 720)
+        self.assertEqual(CAPTURE_JPEG_QUALITY, 72)
+
+        session = ModelChainSession(expected)
+        called: List[str] = []
+        switches: List[Tuple[str, Optional[int]]] = []
+        slept_buckets: List[float] = []
+        cur_sleep = {"v": 0.0}
+
+        def sleep_fn(sec: float) -> None:
+            cur_sleep["v"] += sec
+
+        def call_model(model: str, _hint: Optional[str]) -> str:
+            if cur_sleep["v"] > 0:
+                slept_buckets.append(round(cur_sleep["v"], 2))
+                cur_sleep["v"] = 0.0
+            called.append(model)
+            if model == "gemini-3.5-flash-lite":
+                raise HttpRetryableError(503, '{"error":{"message":"Overloaded"}}')
+            if model == "gemini-3.8-flash":
+                raise HttpRetryableError(429, "Quota exceeded")
+            return '{"action":"click","params":{"x":400,"y":300},"expected_screen":"Menu","progress":"yaklasiyor"}'
+
+        act = ModelChainExecutor.execute(
+            session=session,
+            call_model=call_model,
+            sleep_fn=sleep_fn,
+            on_model_switch=lambda nxt, code: switches.append((nxt, code)),
+        )
+        self.assertEqual(act.action, "click")
+        self.assertEqual(act.expected_screen, "Menu")
+        self.assertEqual(act.progress, "yaklasiyor")
+        self.assertEqual(called, ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium"])
+        self.assertEqual(slept_buckets, [0.6, 0.6])
+        self.assertEqual(switches, [("gemini-3.8-flash", 503), ("gemini-helium", 429)])
+        self.assertTrue(session.is_using_fallback)
+        self.assertEqual(session.current_model, "gemini-helium")
+
+        # Next call stays sticky on gemini-helium
+        called2: List[str] = []
+        act2 = ModelChainExecutor.execute(
+            session=session,
+            call_model=lambda m, _h: (called2.append(m) or '{"action":"done","step_label":"OK"}'),
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(act2.action, "done")
+        self.assertEqual(called2, ["gemini-helium"])
+
+        # All 5 models failing -> full HTTP code + short message
+        fail_session = ModelChainSession(expected)
+        with self.assertRaises(RuntimeError) as ctx:
+            ModelChainExecutor.execute(
+                session=fail_session,
+                call_model=lambda _m, _h: (_ for _ in ()).throw(HttpRetryableError(503, '{"error":{"message":"Busy now"}}')),
+                sleep_fn=lambda _: None,
+            )
+        self.assertIn("503", str(ctx.exception))
+        self.assertIn("Busy now", str(ctx.exception))
+
+        # FatalApiError (401) stops immediately on first model
+        fatal_calls = {"n": 0}
+
+        def fatal_call(_m: str, _h: Optional[str]) -> str:
+            fatal_calls["n"] += 1
+            raise FatalApiError("HTTP 401")
+
+        with self.assertRaises(FatalApiError):
+            ModelChainExecutor.execute(session=ModelChainSession(expected), call_model=fatal_call, sleep_fn=lambda _: None)
+        self.assertEqual(fatal_calls["n"], 1)
+
+    def test_desktop_recovery_planner_nav_guard_and_obstacle_detector(self) -> None:
+        parsed = AgentActionParser.parse_strict(
+            '{"action":"click","params":{"x":100,"y":200},"expected_screen":"Arama sayfası","progress":"stalled"}'
+        )
+        self.assertEqual(parsed.expected_screen, "Arama sayfası")
+        self.assertEqual(parsed.progress, "ayni")
+
+        # Obstacle detector: UAC requires direct handoff; login/CAPTCHA gives prompt hint
+        uac = DesktopObstacleDetector.detect_window_context("Kullanıcı Hesabı Denetimi")
+        self.assertIsNotNone(uac)
+        self.assertTrue(uac.needs_direct_handoff)
+
+        login = DesktopObstacleDetector.detect_window_context("Oturum aç - Google Chrome")
+        self.assertIsNotNone(login)
+        self.assertFalse(login.needs_direct_handoff)
+
+        self.assertIsNone(DesktopObstacleDetector.detect_window_context("Adsız - Not Defteri"))
+
+        # Nav guard: redundant open_app blocked when already in foreground
+        nav = DesktopNavigationGuard()
+        self.assertFalse(nav.evaluate_open_app("not defteri", "Adsız - Notepad").allowed)
+        self.assertTrue(nav.evaluate_open_app("chrome", "Adsız - Notepad").allowed)
+        nav.record_open_app("chrome")
+        nav.record_open_app("chrome")
+        self.assertFalse(nav.evaluate_open_app("chrome", "Masaüstü").allowed)
+
+        # Recovery planner: repeated action blocked + ping-pong oscillation + handoff reset
+        rec = DesktopRecoveryPlanner()
+        rec.observe_new_screen("S1", screen_changed=True, previous_progress="")
+        self.assertTrue(rec.evaluate_before_execution("S1", "click", "click:10:20", unchanged_count=0).allow_execution)
+        rec.record_executed("S1", "click", "click:10:20", "Ayarlar")
+        rec.observe_new_screen("S1", screen_changed=False, previous_progress="ayni")
+        d2 = rec.evaluate_before_execution("S1", "click", "click:10:20", unchanged_count=1)
+        self.assertFalse(d2.allow_execution)
+        self.assertIn("double_click", d2.warning_for_prompt or "")
+        self.assertIn("Ayarlar", rec.build_prompt_recovery_context(unchanged_count=1) or "")
+
+        d3 = rec.evaluate_before_execution("S1", "click", "click:10:20", unchanged_count=2)
+        self.assertFalse(d3.allow_execution)
+        self.assertTrue(d3.escalate_to_handoff)
+
+        rec.observe_new_screen("S2", screen_changed=True, previous_progress="yaklasiyor")
+        rec.observe_new_screen("S1", screen_changed=True, previous_progress="uzaklasti")
+        rec.observe_new_screen("S2", screen_changed=True, previous_progress="uzaklasti")
+        self.assertTrue(rec.has_ping_pong_oscillation())
+        rec.reset_on_user_steering_or_handoff()
+        self.assertFalse(rec.has_ping_pong_oscillation())
+        self.assertEqual(rec.last_expected_screen, "")
 
 
 def main(argv: Sequence[str]) -> int:

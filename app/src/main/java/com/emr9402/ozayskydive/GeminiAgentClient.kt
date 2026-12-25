@@ -15,6 +15,7 @@ object GeminiAgentClient {
     private const val PREF = "ozay_skydive_prefs"
     private const val PREF_TTS_DEFAULT_OFF_V1 = "tts_default_off_v1"
     const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+    val MODEL_CHAIN: List<String> = ModelChainExecutor.MODEL_CHAIN
     private val LEGACY_MODEL_REGEX = Regex("^(models/)?gemini-(1\\.5|2\\.0|2\\.5)\\b", RegexOption.IGNORE_CASE)
 
     private const val SYSTEM_PROMPT =
@@ -25,6 +26,8 @@ object GeminiAgentClient {
         "{\n" +
         "  \"plan\": [\"Adım 1...\", \"Adım 2...\", \"Adım 3...\"],\n" +
         "  \"thought\": \"Şu an hangi uygulamanın hangi ekranındayım, önceki adım gerçekten oldu mu ve hedefe gitmek için neye basmalıyım?\",\n" +
+        "  \"expected_screen\": \"Bu aksiyondan sonra beklenen ekran / sonuç\",\n" +
+        "  \"progress\": \"yaklasiyor|ayni|uzaklasti|tamamlandi\",\n" +
         "  \"step_label\": \"Kısa Türkçe durum (Pill üzerinde gösterilecek)\",\n" +
         "  \"action\": \"aksiyon_adi\",\n" +
         "  \"params\": {}\n" +
@@ -83,7 +86,11 @@ object GeminiAgentClient {
         "12) Konum Analizi (Zorunlu): Her adımda 'thought' alanında önce 'Şu an hangi uygulamanın hangi ekranındayım ve hedefe gitmek için neye basmalıyım?' sorusunu yanıtla; prompttaki 'Şu anki uygulama: <Ad> (<paket>)' bilgisini mutlaka dikkate al.\n" +
         "13) Aynı Ekrandaki İşlemler: Kullanıcı 'bu ekrandaki şuna bas / bunu sil / buradaki...' dediyse ASLA back veya open_app kullanma; doğrudan mevcut ekrandaki öğeye tap_id, long_press_id veya tap_xy uygula.\n" +
         "14) Bulamazsa Önce Uygulama İçi Arama: Aranan kişi, sohbet, ayar veya içerik ekranda görünmüyorsa (veya 1 kez back ile uygulamanın ana ekranına dönülünce de yoksa), sonsuz kaydırmak ya da tekrar back'e basmak yerine o uygulamadaki arama çubuğuna / büyüteç ikonuna tap_and_type ile aranan ifadeyi yaz, bir sonraki adımda çıkan sonucu görüp tıkla.\n" +
-        "15) Çık-Gir Döngüsü Engeli: Zaten hedef uygulama içindeyken aynı paketi tekrar open_app ile açma ve üst üste back basıp ana ekrana (launcher) düşme; kullanıcı başka bir uygulama istemedikçe aktif uygulamadan çıkma."
+        "15) Çık-Gir Döngüsü Engeli: Zaten hedef uygulama içindeyken aynı paketi tekrar open_app ile açma ve üst üste back basıp ana ekrana (launcher) düşme; kullanıcı başka bir uygulama istemedikçe aktif uygulamadan çıkma.\n" +
+        "16) Popup / Reklam / İzin / Klavye Engeli Kurtarma: Beklenmedik reklam, çerez penceresi veya tanıtım kartı çıkarsa önce 'Kapat/Atla/Şimdi değil/✕' düğmesine tap_id ile bas; izin diyalogu hedef için zorunlu değilse reddet, zorunluysa confirm_required=true veya ask_user ile sor; klavye hedef butonu kapatıyorsa gizle veya yukarı kaydır.\n" +
+        "17) Kademeli Krizden Çıkma (Loop Breaker): Tıklama ekranı değiştirmediyse aynı yeri ASLA tekrar tıklama. Katman 1: etkileşim yöntemini değiştir (tap_id <-> tap_xy, type_text -> tap_and_type). Katman 2: strateji değiştir (uygulama içi arama tap_and_type, scroll_and_find, search_in_app veya sistem intent'i). Katman 3: hala ilerleme yoksa ask_user ile kullanıcıya devret.\n" +
+        "18) Beklenen vs Gerçek Ekran Doğrulaması (Self-Verification): Her aksiyon için 'expected_screen' ve 'progress' (yaklasiyor|ayni|uzaklasti|tamamlandi) doldur. Sonraki turda önceki 'expected_screen' ile gerçek ekranı (actual_screen) karşılaştır; yanlış ekrana düştüysen uygulamadan çık-gir yapmadan uygulama içinden toparla.\n" +
+        "19) Çözülemeyen Engel Devri (Takeover Handoff): CAPTCHA, şifre/parola, OTP/2FA/PIN, boş FLAG_SECURE ekranı veya belirsiz kişi/seçim çıkarsa ASLA rastgele tıklama veya tahmin yapma; ask_user ile kontrolü kullanıcıya devret ve kullanıcı tamamlayınca aynı görevden devam et."
 
     fun sanitizeModel(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
@@ -194,6 +201,9 @@ object GeminiAgentClient {
             .apply()
     }
 
+    fun createModelChainSession(ctx: Context): ModelChainSession =
+        ModelChainSession(ModelChainExecutor.buildChain(getModel(ctx)))
+
     private fun buildUserPrompt(
         goal: String,
         step: Int,
@@ -211,6 +221,7 @@ object GeminiAgentClient {
         customInstructions: String,
         loopWarning: String?,
         secureScreenWarning: String?,
+        recoveryHint: String?,
         extraWarning: String?,
         jsonCorrectionHint: String?
     ): String = buildString {
@@ -256,6 +267,9 @@ object GeminiAgentClient {
         }
         if (!loopWarning.isNullOrBlank()) {
             append("\n").append(loopWarning)
+        }
+        if (!recoveryHint.isNullOrBlank()) {
+            append("\n").append(recoveryHint)
         }
         if (!extraWarning.isNullOrBlank()) {
             append("\n").append(extraWarning)
@@ -321,22 +335,35 @@ object GeminiAgentClient {
             conn.disconnect()
         }
 
-        if (code == 429 || code in 500..599) {
-            throw HttpRetryableException(code, "HTTP $code")
+        if (code == 429 || code in 500..599 || code == 404) {
+            val detail = AgentErrorFormatter.extractShortServerError(respText, "HTTP $code")
+            throw HttpRetryableException(code, detail)
+        }
+        if (code in 401..403) {
+            val detail = AgentErrorFormatter.extractShortServerError(respText, "Yetkisiz istek")
+            throw AgentFriendlyException("API anahtarı geçersiz veya yetkisiz (HTTP $code): $detail")
         }
         if (code !in 200..299) {
-            throw AgentFriendlyException("Sunucu şu an yanıt veremedi (HTTP $code). Lütfen tekrar dene.")
+            val detail = AgentErrorFormatter.extractShortServerError(respText, "Bilinmeyen hata")
+            throw AgentFriendlyException("Sunucu yanıt vermedi (HTTP $code): $detail")
         }
 
         val respJson = JSONObject(respText)
         val embeddedError = respJson.optJSONObject("error")
         if (embeddedError != null) {
             val errCode = embeddedError.optInt("code", 0)
-            if (errCode == 429 || errCode in 500..599) {
-                throw HttpRetryableException(errCode, "HTTP $errCode")
+            val errMsg = AgentErrorFormatter.extractShortServerError(
+                embeddedError.toString(),
+                "HTTP $errCode"
+            )
+            if (errCode == 429 || errCode in 500..599 || errCode == 404) {
+                throw HttpRetryableException(errCode, errMsg)
+            }
+            if (errCode in 401..403) {
+                throw AgentFriendlyException("API anahtarı geçersiz veya yetkisiz (HTTP $errCode): $errMsg")
             }
             if (errCode > 0) {
-                throw AgentFriendlyException("Sunucu şu an yanıt veremedi (HTTP $errCode). Lütfen tekrar dene.")
+                throw AgentFriendlyException("Sunucu yanıt vermedi (HTTP $errCode): $errMsg")
             }
         }
         return respJson
@@ -363,23 +390,27 @@ object GeminiAgentClient {
         activeAnnotationsCount: Int = 0,
         loopWarning: String? = null,
         secureScreenWarning: String? = null,
+        recoveryHint: String? = null,
         extraWarning: String? = null,
+        modelSession: ModelChainSession? = null,
         shouldAbort: () -> Boolean = { false },
+        onModelSwitch: ((nextModel: String, statusCode: Int?) -> Unit)? = null,
         onRetryStatus: ((String) -> Unit)? = null
     ): AgentAction {
         val key = getApiKey(ctx)
         require(key.isNotEmpty()) { "API anahtarı bulunamadı. Özay sohbetine giriş yap." }
-        val model = getModel(ctx)
+        val session = modelSession ?: createModelChainSession(ctx)
         val customInstructions = getCustomInstructions(ctx)
-        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
 
-        return AgentRetryExecutor.execute(
-            maxTransientRetries = 3,
+        return ModelChainExecutor.execute(
+            session = session,
+            switchDelayMs = ModelChainExecutor.SWITCH_DELAY_MS,
             maxJsonRetries = 1,
-            retryDelaysMs = AgentRetryExecutor.DEFAULT_TRANSIENT_RETRY_DELAYS_MS,
             shouldAbort = shouldAbort,
+            onModelSwitch = onModelSwitch,
             onRetryStatus = onRetryStatus,
-            callModel = { jsonCorrectionHint ->
+            callModel = { modelName, jsonCorrectionHint ->
+                val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=$key"
                 val prompt = buildUserPrompt(
                     goal = goal,
                     step = step,
@@ -397,6 +428,7 @@ object GeminiAgentClient {
                     customInstructions = customInstructions,
                     loopWarning = loopWarning,
                     secureScreenWarning = secureScreenWarning,
+                    recoveryHint = recoveryHint,
                     extraWarning = extraWarning,
                     jsonCorrectionHint = jsonCorrectionHint
                 )
