@@ -16,6 +16,7 @@ object GeminiAgentClient {
     private const val PREF_TTS_DEFAULT_OFF_V1 = "tts_default_off_v1"
     const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
     val MODEL_CHAIN: List<String> = ModelChainExecutor.MODEL_CHAIN
+    internal var apiBaseUrl: String = "https://generativelanguage.googleapis.com/v1beta/models"
     private val LEGACY_MODEL_REGEX = Regex("^(models/)?gemini-(1\\.5|2\\.0|2\\.5)\\b", RegexOption.IGNORE_CASE)
 
     private const val SYSTEM_PROMPT =
@@ -348,7 +349,11 @@ object GeminiAgentClient {
             throw AgentFriendlyException("Sunucu yanıt vermedi (HTTP $code): $detail")
         }
 
-        val respJson = JSONObject(respText)
+        val respJson = try {
+            JSONObject(respText)
+        } catch (e: org.json.JSONException) {
+            throw HttpRetryableException(502, "Sunucu geçersiz JSON gövdesi döndürdü")
+        }
         val embeddedError = respJson.optJSONObject("error")
         if (embeddedError != null) {
             val errCode = embeddedError.optInt("code", 0)
@@ -370,6 +375,74 @@ object GeminiAgentClient {
             .optJSONArray("candidates")?.optJSONObject(0)
             ?.optJSONObject("content")?.optJSONArray("parts")
             ?.optJSONObject(0)?.optString("text", "").orEmpty()
+    }
+
+    internal fun requestNextActionWithApiKey(
+        apiKey: String,
+        goal: String,
+        step: Int,
+        maxSteps: Int,
+        activeAppName: String,
+        activePackage: String,
+        screenInfo: String,
+        uiSummary: String,
+        currentPlan: List<String>,
+        completedSteps: List<String>,
+        hasSavedScreenshot: Boolean,
+        savedScreenshotPackage: String,
+        screenshotBase64: String?,
+        steeringInstructions: List<String> = emptyList(),
+        activeAnnotationsCount: Int = 0,
+        customInstructions: String = "",
+        loopWarning: String? = null,
+        secureScreenWarning: String? = null,
+        recoveryHint: String? = null,
+        extraWarning: String? = null,
+        modelSession: ModelChainSession = ModelChainSession(ModelChainExecutor.MODEL_CHAIN),
+        switchDelayMs: Long = ModelChainExecutor.SWITCH_DELAY_MS,
+        sleepFn: (Long) -> Unit = { Thread.sleep(it) },
+        shouldAbort: () -> Boolean = { false },
+        onModelSwitch: ((nextModel: String, statusCode: Int?) -> Unit)? = null,
+        onRetryStatus: ((String) -> Unit)? = null
+    ): AgentAction {
+        require(apiKey.isNotEmpty()) { "API anahtarı bulunamadı. Özay sohbetine giriş yap." }
+        val base = apiBaseUrl.trimEnd('/')
+
+        return ModelChainExecutor.execute(
+            session = modelSession,
+            switchDelayMs = switchDelayMs,
+            maxJsonRetries = 1,
+            sleepFn = sleepFn,
+            shouldAbort = shouldAbort,
+            onModelSwitch = onModelSwitch,
+            onRetryStatus = onRetryStatus,
+            callModel = { modelName, jsonCorrectionHint ->
+                val endpoint = "$base/$modelName:generateContent?key=$apiKey"
+                val prompt = buildUserPrompt(
+                    goal = goal,
+                    step = step,
+                    maxSteps = maxSteps,
+                    activeAppName = activeAppName,
+                    activePackage = activePackage,
+                    screenInfo = screenInfo,
+                    uiSummary = uiSummary,
+                    currentPlan = currentPlan,
+                    completedSteps = completedSteps,
+                    hasSavedScreenshot = hasSavedScreenshot,
+                    savedScreenshotPackage = savedScreenshotPackage,
+                    steeringInstructions = steeringInstructions,
+                    activeAnnotationsCount = activeAnnotationsCount,
+                    customInstructions = customInstructions,
+                    loopWarning = loopWarning,
+                    secureScreenWarning = secureScreenWarning,
+                    recoveryHint = recoveryHint,
+                    extraWarning = extraWarning,
+                    jsonCorrectionHint = jsonCorrectionHint
+                )
+                performGeminiHttpPost(endpoint, prompt, screenshotBase64)
+            },
+            parseAction = { raw -> AgentActionParser.parseStrict(raw) }
+        )
     }
 
     fun requestNextAction(
@@ -397,44 +470,31 @@ object GeminiAgentClient {
         onModelSwitch: ((nextModel: String, statusCode: Int?) -> Unit)? = null,
         onRetryStatus: ((String) -> Unit)? = null
     ): AgentAction {
-        val key = getApiKey(ctx)
-        require(key.isNotEmpty()) { "API anahtarı bulunamadı. Özay sohbetine giriş yap." }
-        val session = modelSession ?: createModelChainSession(ctx)
-        val customInstructions = getCustomInstructions(ctx)
-
-        return ModelChainExecutor.execute(
-            session = session,
-            switchDelayMs = ModelChainExecutor.SWITCH_DELAY_MS,
-            maxJsonRetries = 1,
+        return requestNextActionWithApiKey(
+            apiKey = getApiKey(ctx),
+            goal = goal,
+            step = step,
+            maxSteps = maxSteps,
+            activeAppName = activeAppName,
+            activePackage = activePackage,
+            screenInfo = screenInfo,
+            uiSummary = uiSummary,
+            currentPlan = currentPlan,
+            completedSteps = completedSteps,
+            hasSavedScreenshot = hasSavedScreenshot,
+            savedScreenshotPackage = savedScreenshotPackage,
+            screenshotBase64 = screenshotBase64,
+            steeringInstructions = steeringInstructions,
+            activeAnnotationsCount = activeAnnotationsCount,
+            customInstructions = getCustomInstructions(ctx),
+            loopWarning = loopWarning,
+            secureScreenWarning = secureScreenWarning,
+            recoveryHint = recoveryHint,
+            extraWarning = extraWarning,
+            modelSession = modelSession ?: createModelChainSession(ctx),
             shouldAbort = shouldAbort,
             onModelSwitch = onModelSwitch,
-            onRetryStatus = onRetryStatus,
-            callModel = { modelName, jsonCorrectionHint ->
-                val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=$key"
-                val prompt = buildUserPrompt(
-                    goal = goal,
-                    step = step,
-                    maxSteps = maxSteps,
-                    activeAppName = activeAppName,
-                    activePackage = activePackage,
-                    screenInfo = screenInfo,
-                    uiSummary = uiSummary,
-                    currentPlan = currentPlan,
-                    completedSteps = completedSteps,
-                    hasSavedScreenshot = hasSavedScreenshot,
-                    savedScreenshotPackage = savedScreenshotPackage,
-                    steeringInstructions = steeringInstructions,
-                    activeAnnotationsCount = activeAnnotationsCount,
-                    customInstructions = customInstructions,
-                    loopWarning = loopWarning,
-                    secureScreenWarning = secureScreenWarning,
-                    recoveryHint = recoveryHint,
-                    extraWarning = extraWarning,
-                    jsonCorrectionHint = jsonCorrectionHint
-                )
-                performGeminiHttpPost(endpoint, prompt, screenshotBase64)
-            },
-            parseAction = { raw -> AgentActionParser.parseStrict(raw) }
+            onRetryStatus = onRetryStatus
         )
     }
 }
