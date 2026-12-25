@@ -1750,7 +1750,8 @@ class OzayAccessibilityService : AccessibilityService() {
                 performGlobalAction(GLOBAL_ACTION_BACK)
                 Thread.sleep(350L)
             }
-            matchedChatTitle = scrollAndFindAndTap(contactQuery, "up", 5)
+            val findRes = scrollAndFindAndTap(contactQuery, "down", 6)
+            matchedChatTitle = if (findRes.found) findRes.matchedLabel ?: contactQuery else null
         }
 
         if (matchedChatTitle == null) return "NOT_FOUND_IN_WA"
@@ -2028,18 +2029,124 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun scrollAndFindAndTap(targetText: String, direction: String = "up", maxScrolls: Int = 5): String? {
+    private data class ScrollFindResult(
+        val found: Boolean,
+        val matchedLabel: String? = null,
+        val reachedEnd: Boolean = false,
+        val scrollsDone: Int = 0
+    )
+
+    private fun tapMatchedNodeSmart(node: AccessibilityNodeInfo, physW: Int, physH: Int): Boolean {
+        val screenArea = physW.toLong().coerceAtLeast(1L) * physH.toLong().coerceAtLeast(1L)
+        val maxContainerArea = (screenArea * 0.85).toLong()
+
+        var targetClickable: AccessibilityNodeInfo? = null
+        val selfIsClickable = try { node.isClickable } catch (_: Exception) { false }
+        if (selfIsClickable) {
+            targetClickable = node
+        } else {
+            var cur: AccessibilityNodeInfo? = try { node.parent } catch (_: Exception) { null }
+            var hops = 0
+            while (cur != null && hops < 6) {
+                val curClickable = try { cur.isClickable } catch (_: Exception) { false }
+                if (curClickable) {
+                    val pr = Rect()
+                    val pArea = try {
+                        cur.getBoundsInScreen(pr)
+                        pr.width().toLong().coerceAtLeast(0L) * pr.height().toLong().coerceAtLeast(0L)
+                    } catch (_: Exception) {
+                        Long.MAX_VALUE
+                    }
+                    if (pArea in 1L..maxContainerArea) {
+                        targetClickable = cur
+                    }
+                    break
+                }
+                cur = try { cur.parent } catch (_: Exception) { null }
+                hops++
+            }
+        }
+
+        val liveRect = Rect()
+        var hasLiveBounds = false
+        val boundsSource = node
+        try {
+            boundsSource.refresh()
+            boundsSource.getBoundsInScreen(liveRect)
+            if (liveRect.width() > 4 && liveRect.height() > 4 &&
+                liveRect.right > 0 && liveRect.left < physW &&
+                liveRect.bottom > 0 && liveRect.top < physH
+            ) {
+                hasLiveBounds = true
+            }
+        } catch (_: Exception) {}
+
+        if (!hasLiveBounds && targetClickable != null) {
+            try {
+                targetClickable.refresh()
+                targetClickable.getBoundsInScreen(liveRect)
+                if (liveRect.width() > 4 && liveRect.height() > 4 &&
+                    liveRect.right > 0 && liveRect.left < physW &&
+                    liveRect.bottom > 0 && liveRect.top < physH
+                ) {
+                    hasLiveBounds = true
+                }
+            } catch (_: Exception) {}
+        }
+
+        if (hasLiveBounds) {
+            showTapRipple(
+                liveRect.centerX().coerceIn(1, (physW - 1).coerceAtLeast(1)),
+                liveRect.centerY().coerceIn(1, (physH - 1).coerceAtLeast(1))
+            )
+        }
+
+        val clickedByNode = if (targetClickable != null) {
+            try {
+                targetClickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            false
+        }
+        if (clickedByNode) return true
+
+        if (hasLiveBounds) {
+            val tapX = liveRect.centerX().coerceIn(1, (physW - 1).coerceAtLeast(1))
+            val tapY = liveRect.centerY().coerceIn(1, (physH - 1).coerceAtLeast(1))
+            performTap(tapX, tapY, showRipple = false)
+            return true
+        }
+        return false
+    }
+
+    private fun scrollAndFindAndTap(
+        targetText: String,
+        direction: String = "down",
+        maxScrolls: Int = 6
+    ): ScrollFindResult {
         val targetCompact = TurkishText.foldTrCompact(targetText)
-        if (targetCompact.length < 2) return null
+        if (targetCompact.length < 2) return ScrollFindResult(found = false)
+
+        val (physW, physH) = getPhysicalScreenSize()
+        val w = physW.toFloat()
+        val h = physH.toFloat()
+        val dirNorm = direction.trim().lowercase(Locale.ROOT)
+        // "up" scrolls back up (25% -> 78%); default "down" / "scroll_down" scrolls down the list (78% -> 25%)
+        val scrollBackUp = dirNorm == "up" || dirNorm == "scroll_up"
+        val swipeX = (w * 0.5f).toInt()
+        val swipeStartY = if (scrollBackUp) (h * 0.25f).toInt() else (h * 0.78f).toInt()
+        val swipeEndY = if (scrollBackUp) (h * 0.78f).toInt() else (h * 0.25f).toInt()
 
         for (attempt in 0..maxScrolls) {
-            if (stopFlag.get()) return null
-            val root = getActiveAppRootNode() ?: return null
-            var matchedRect: Rect? = null
+            if (stopFlag.get()) return ScrollFindResult(found = false, scrollsDone = attempt)
+            val root = getActiveAppRootNode() ?: return ScrollFindResult(found = false, scrollsDone = attempt)
+            var matchedNode: AccessibilityNodeInfo? = null
             var matchedLabel: String? = null
 
             fun searchNode(node: AccessibilityNodeInfo?) {
-                if (node == null || matchedRect != null) return
+                if (node == null || matchedNode != null) return
                 if (node.packageName?.toString() == packageName) return
                 if (node.isEditable) return
                 val rawT = node.text?.toString()?.trim().orEmpty()
@@ -2049,8 +2156,11 @@ class OzayAccessibilityService : AccessibilityService() {
                 if (hitT || hitD) {
                     val r = Rect()
                     node.getBoundsInScreen(r)
-                    if (r.width() > 8 && r.height() > 8) {
-                        matchedRect = r
+                    if (r.width() > 8 && r.height() > 8 &&
+                        r.bottom > 0 && r.top < physH &&
+                        r.right > 0 && r.left < physW
+                    ) {
+                        matchedNode = node
                         matchedLabel = if (hitT) rawT else rawD
                         return
                     }
@@ -2060,16 +2170,32 @@ class OzayAccessibilityService : AccessibilityService() {
                 }
             }
             searchNode(root)
-            if (matchedRect != null) {
-                performTap(matchedRect!!.centerX(), matchedRect!!.centerY())
-                return matchedLabel ?: targetText
+            if (matchedNode != null) {
+                tapMatchedNodeSmart(matchedNode!!, physW, physH)
+                return ScrollFindResult(
+                    found = true,
+                    matchedLabel = matchedLabel ?: targetText,
+                    scrollsDone = attempt
+                )
             }
             if (attempt < maxScrolls) {
-                performSwipe(direction)
-                Thread.sleep(520L)
+                val beforeSig = collectLightScreenSig()
+                performCustomSwipe(swipeX, swipeStartY, swipeX, swipeEndY)
+                sleepInterruptible(560L)
+                if (stopFlag.get()) {
+                    return ScrollFindResult(found = false, scrollsDone = attempt + 1)
+                }
+                val afterSig = collectLightScreenSig()
+                if (afterSig == beforeSig) {
+                    return ScrollFindResult(
+                        found = false,
+                        reachedEnd = true,
+                        scrollsDone = attempt + 1
+                    )
+                }
             }
         }
-        return null
+        return ScrollFindResult(found = false, reachedEnd = false, scrollsDone = maxScrolls)
     }
 
     private enum class AppLaunchResult { LAUNCHED, ALREADY_FOREGROUND, NOT_FOUND }
@@ -2387,7 +2513,9 @@ class OzayAccessibilityService : AccessibilityService() {
         val uiSummaryText: String,
         val uiHash: String,
         val somNodeRefs: Map<Int, AccessibilityNodeInfo> = emptyMap(),
-        val activeAppCategory: AppCategory = AppCategory.GENERAL
+        val activeAppCategory: AppCategory = AppCategory.GENERAL,
+        val hasScrollableContainer: Boolean = false,
+        val isAppHomeScreen: Boolean = false
     )
 
     private data class ScreenshotCaptureResult(
@@ -2428,10 +2556,27 @@ class OzayAccessibilityService : AccessibilityService() {
         val passiveTexts = ArrayList<String>()
         val seenInteractive = HashSet<String>()
         val seenPassive = HashSet<String>()
+        var hasScrollable = false
 
         fun walk(node: AccessibilityNodeInfo?) {
             if (node == null) return
             if (node.packageName?.toString() == packageName && pkg != packageName) return
+            if (!hasScrollable && node.isVisibleToUser) {
+                val cls = node.className?.toString().orEmpty()
+                if (node.isScrollable ||
+                    cls.contains("RecyclerView", ignoreCase = true) ||
+                    cls.contains("ListView", ignoreCase = true) ||
+                    cls.contains("ScrollView", ignoreCase = true) ||
+                    cls.contains("NestedScrollView", ignoreCase = true) ||
+                    cls.contains("ViewPager", ignoreCase = true)
+                ) {
+                    val sr = Rect()
+                    node.getBoundsInScreen(sr)
+                    if (sr.width() > 10 && sr.height() > 10 && sr.bottom > 0 && sr.top < sh && sr.right > 0 && sr.left < sw) {
+                        hasScrollable = true
+                    }
+                }
+            }
             val txt = node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
             val resId = node.viewIdResourceName?.substringAfterLast("/")?.take(32).orEmpty()
@@ -2503,6 +2648,11 @@ class OzayAccessibilityService : AccessibilityService() {
         } else {
             AppCategory.GENERAL
         }
+        val appHome = if (includeSummaryAndCategory) {
+            AppNavigationGuard.isLikelyAppHomeScreen(pkg, nodes, passiveTexts, sh)
+        } else {
+            false
+        }
         return SomObservation(
             activePackage = pkg,
             activeAppName = appName,
@@ -2513,7 +2663,9 @@ class OzayAccessibilityService : AccessibilityService() {
             uiSummaryText = summary,
             uiHash = hash,
             somNodeRefs = nodeRefs ?: emptyMap(),
-            activeAppCategory = activeCategory
+            activeAppCategory = activeCategory,
+            hasScrollableContainer = hasScrollable,
+            isAppHomeScreen = appHome
         )
     }
 
@@ -3325,8 +3477,8 @@ class OzayAccessibilityService : AccessibilityService() {
         val w = physW.toFloat()
         val h = physH.toFloat()
         val (x1, y1, x2, y2) = when (dir.lowercase(Locale.ROOT)) {
-            "up" -> listOf(w * 0.5f, h * 0.74f, w * 0.5f, h * 0.24f)
-            "down" -> listOf(w * 0.5f, h * 0.26f, w * 0.5f, h * 0.76f)
+            "up" -> listOf(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.25f)
+            "down" -> listOf(w * 0.5f, h * 0.25f, w * 0.5f, h * 0.78f)
             "left" -> listOf(w * 0.82f, h * 0.5f, w * 0.18f, h * 0.5f)
             else -> listOf(w * 0.18f, h * 0.5f, w * 0.82f, h * 0.5f)
         }
@@ -4469,12 +4621,15 @@ class OzayAccessibilityService : AccessibilityService() {
             var prevScreenSig: String? = null
             var lastReportedProgress = ""
             var effectiveMaxSteps = MAX_AGENT_STEPS
+            var launcherAutoRecoverCount = 0
 
             fun drainSteering(stepNum: Int) {
                 var added = false
+                val newSteeringTexts = mutableListOf<String>()
                 while (true) {
                     val next = steeringQueue.poll() ?: break
                     steeringInstructions.add(next)
+                    newSteeringTexts.add(next)
                     completedSteps.add("Adım $stepNum: kullanıcı canlı yönlendirme ekledi -> '$next'")
                     added = true
                 }
@@ -4482,6 +4637,18 @@ class OzayAccessibilityService : AccessibilityService() {
                     pendingSteeringWake = false
                     loopGuard.resetOnUserSteering()
                     navGuard.resetOnUserSteering()
+                    val lockedPkg = navGuard.sessionTargetPackage
+                    if (lockedPkg != null) {
+                        val lockedAppName = resolveAppDisplayName(lockedPkg)
+                        val candidateAppNames = (cachedInstalledApps.map { it.displayName } + APP_ALIASES.keys).distinct()
+                        val shouldUnlock = newSteeringTexts.any { s ->
+                            navGuard.goalMentionsOtherApp(s, lockedPkg, lockedAppName, candidateAppNames) ||
+                                navGuard.isLauncherReturnAllowedByGoal(s)
+                        }
+                        if (shouldUnlock) {
+                            navGuard.clearSessionTargetPackage()
+                        }
+                    }
                     recoveryPlanner.resetOnUserSteeringOrHandoff()
                     handedOffScreenSigs.clear()
                     prevScreenSig = null
@@ -4497,14 +4664,43 @@ class OzayAccessibilityService : AccessibilityService() {
                 }
                 if (tryInstantLocalCommand(cleanGoal)) return@execute
 
+                if (cachedInstalledApps.isEmpty()) refreshInstalledAppsCache()
+                val startPkg = getActiveAppRootNode()?.packageName?.toString().orEmpty().trim()
+                val candidateAppNames = (cachedInstalledApps.map { it.displayName } + APP_ALIASES.keys).distinct()
+                if (startPkg.isNotEmpty() && startPkg != "bilinmiyor" && !AppNavigationGuard.isLauncherPackage(startPkg, defaultLauncherPkg)) {
+                    val mentionsOther = navGuard.goalMentionsOtherApp(
+                        goal = cleanGoal,
+                        currentPkg = startPkg,
+                        currentAppName = resolveAppDisplayName(startPkg),
+                        candidateAppNames = candidateAppNames
+                    )
+                    if (!mentionsOther) {
+                        navGuard.lockSessionTargetPackage(startPkg, defaultLauncherPkg)
+                    }
+                }
+
                 var step = 1
                 while (step <= effectiveMaxSteps && !stopFlag.get()) {
                     drainSteering(step)
+                    var effectiveGoal = steeringInstructions.lastOrNull()?.takeIf { it.isNotBlank() } ?: cleanGoal
 
                     // 1. OBSERVE: fresh UI tree + fresh 720p SoM screenshot every step
                     val backupSuffix = if (modelSession.isUsingFallback) " · Yedek model: ${modelSession.currentModel}" else ""
                     setStatus("Adım $step/$effectiveMaxSteps · Ekran inceleniyor$backupSuffix...", "#A78BFA")
                     var obs = collectSomObservation()
+
+                    val recoverPkg = navGuard.shouldRecoverSessionAppFromLauncher(obs.activePackage, effectiveGoal, defaultLauncherPkg)
+                    if (recoverPkg != null && launcherAutoRecoverCount < 2) {
+                        launcherAutoRecoverCount++
+                        navGuard.recordLauncherDropFromBack(recoverPkg)
+                        tryLaunchPackage(recoverPkg, blockIfForeground = true)
+                        completedSteps.add("Adım $step: ekran ana ekrana düştüğü için $recoverPkg geri açıldı ve back kilitlendi")
+                        pendingExtraWarning = "UYARI: Ekran ana ekrana (launcher) düştü; $recoverPkg geri açıldı ve bu görev boyunca 'back' kilitlendi. Aşağı kaydır veya arama çubuğunu kullan."
+                        sleepInterruptible(850L)
+                        step++
+                        continue
+                    }
+
                     var shot = captureSomScreenshot(obs.nodes, obs.screenWidth, obs.screenHeight)
                     var screenSig = "${obs.activePackage}|${obs.uiHash}|${shot.visualHash}"
                     val screenChanged = (prevScreenSig == null || prevScreenSig != screenSig)
@@ -4619,7 +4815,10 @@ class OzayAccessibilityService : AccessibilityService() {
                         },
                         onRetryStatus = { msg -> setStatus("⏳ $msg", "#FBBF24") },
                         deviceEcosystem = AppEcosystemKnowledge.detectCurrentDeviceEcosystem(),
-                        activeAppCategory = obs.activeAppCategory
+                        activeAppCategory = obs.activeAppCategory,
+                        isScrollableScreen = obs.hasScrollableContainer,
+                        isAppHomeScreen = obs.isAppHomeScreen,
+                        sessionTargetPackage = navGuard.sessionTargetPackage.orEmpty()
                     )
                     pendingExtraWarning = null
                     lastReportedProgress = act.progress
@@ -4628,7 +4827,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         currentPlan = act.plan
                     }
 
-                    val effectiveGoal = steeringInstructions.lastOrNull()?.takeIf { it.isNotBlank() } ?: cleanGoal
+                    effectiveGoal = steeringInstructions.lastOrNull()?.takeIf { it.isNotBlank() } ?: cleanGoal
 
                     // Block consecutive capture_shot / save_screenshot when screen did not change
                     if (loopGuard.shouldBlockConsecutiveCapture(act.action)) {
@@ -4639,7 +4838,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         continue
                     }
 
-                    // Code-level exit-reenter (çık-gir) & same-screen guard for back and open_app
+                    // Code-level exit-reenter (çık-gir) & same-screen guard for back, home, and open_app
                     var resolvedOpenAppPkg: String? = null
                     var postActionNavWarning: String? = null
                     if (act.action == "back") {
@@ -4648,12 +4847,26 @@ class OzayAccessibilityService : AccessibilityService() {
                             activePkg = obs.activePackage,
                             activeAppName = obs.activeAppName,
                             hasInAppSearch = AppNavigationGuard.hasInAppSearchNode(obs.nodes),
-                            defaultLauncherPkg = defaultLauncherPkg
+                            defaultLauncherPkg = defaultLauncherPkg,
+                            isAppHomeScreen = obs.isAppHomeScreen
                         )
                         if (!navDec.allowed) {
                             completedSteps.add("Adım $step: back engellendi (${navDec.logNote ?: "çık-gir koruması"})")
                             pendingExtraWarning = navDec.warningForPrompt
                             sleepInterruptible(150L)
+                            step++
+                            continue
+                        }
+                    } else if (act.action == "home") {
+                        val homeDec = navGuard.evaluateHome(
+                            goal = effectiveGoal,
+                            activePkg = obs.activePackage,
+                            defaultLauncherPkg = defaultLauncherPkg
+                        )
+                        if (!homeDec.allowed) {
+                            completedSteps.add("Adım $step: home engellendi (${homeDec.logNote ?: "uygulama kilidi"})")
+                            pendingExtraWarning = homeDec.warningForPrompt
+                            sleepInterruptible(120L)
                             step++
                             continue
                         }
@@ -4923,8 +5136,17 @@ class OzayAccessibilityService : AccessibilityService() {
                         }
                         "scroll_and_find" -> {
                             val target = act.text.ifBlank { act.query }.ifBlank { act.contact }
-                            val hitLabel = scrollAndFindAndTap(target, act.direction, 5)
-                            completedSteps.add("Adım $step: scroll_and_find('$target')=${if (hitLabel != null) "bulundu($hitLabel)" else "bulunamadı"}")
+                            val res = scrollAndFindAndTap(target, act.direction.ifBlank { "down" }, 6)
+                            if (res.found) {
+                                val hitLabel = res.matchedLabel ?: target
+                                completedSteps.add("Adım $step: scroll_and_find('$target')=bulundu('$hitLabel', ${res.scrollsDone} kaydırma) ve tıklandı")
+                            } else if (res.reachedEnd) {
+                                completedSteps.add("Adım $step: scroll_and_find('$target')=listenin sonuna ulaşıldı (${res.scrollsDone} kaydırma, bulunamadı)")
+                                pendingExtraWarning = "UYARI: '$target' için kaydırma listenin sonuna ulaştı (${res.scrollsDone} kaydırma, ekran değişmedi). Şimdi uygulamadaki arama çubuğuna / büyüteç ikonuna tap_and_type ile '$target' yazıp bul!"
+                            } else {
+                                completedSteps.add("Adım $step: scroll_and_find('$target')=bulunamadı (${res.scrollsDone} kaydırma)")
+                                pendingExtraWarning = "UYARI: '$target' ${res.scrollsDone} kaydırmada bulunamadı. Şimdi uygulamadaki arama çubuğuna / büyüteç ikonuna tap_and_type ile '$target' yazıp bul!"
+                            }
                             loopGuard.recordExecutedAction(act.action)
                             minSettleMs = 750L
                             maxWaitMs = 1300L
@@ -4946,11 +5168,23 @@ class OzayAccessibilityService : AccessibilityService() {
                             maxWaitMs = 1100L
                         }
                         "home" -> {
-                            performGlobalAction(GLOBAL_ACTION_HOME)
-                            completedSteps.add("Adım $step: home")
-                            loopGuard.recordExecutedAction(act.action)
-                            minSettleMs = 950L
-                            maxWaitMs = 1500L
+                            val homeDec = navGuard.evaluateHome(
+                                goal = effectiveGoal,
+                                activePkg = obs.activePackage,
+                                defaultLauncherPkg = defaultLauncherPkg
+                            )
+                            if (!homeDec.allowed) {
+                                completedSteps.add("Adım $step: home engellendi (${homeDec.logNote ?: "uygulama kilidi"})")
+                                pendingExtraWarning = homeDec.warningForPrompt
+                                minSettleMs = 120L
+                                maxWaitMs = 200L
+                            } else {
+                                performGlobalAction(GLOBAL_ACTION_HOME)
+                                completedSteps.add("Adım $step: home")
+                                loopGuard.recordExecutedAction(act.action)
+                                minSettleMs = 950L
+                                maxWaitMs = 1500L
+                            }
                         }
                         "recents" -> {
                             performGlobalAction(GLOBAL_ACTION_RECENTS)
@@ -5251,10 +5485,24 @@ class OzayAccessibilityService : AccessibilityService() {
                             !AppNavigationGuard.isLauncherPackage(obs.activePackage, defaultLauncherPkg)
                         ) {
                             navGuard.recordLauncherDropFromBack(obs.activePackage)
-                            val dropWarn = "UYARI: 'back' aksiyonu '${obs.activeAppName}' (${obs.activePackage}) uygulamasından Ana Ekrana düşürdü! Çık-gir döngüsünü önlemek için bu uygulamada 'back' kilitlendi. Uygulamaya tekrar dönüldüğünde ASLA tekrar back basma; uygulama içi arama çubuğunu veya menüleri kullan."
-                            postActionNavWarning = dropWarn
-                            completedSteps.add("Adım $step: back sonrası ana ekrana düşüldü (${obs.activePackage} -> $postBackPkg), back kilitlendi")
-                            pendingExtraWarning = if (pendingExtraWarning.isNullOrBlank()) postActionNavWarning else "$pendingExtraWarning\n$postActionNavWarning"
+                            val lockedPkg = navGuard.sessionTargetPackage
+                            if (lockedPkg != null &&
+                                launcherAutoRecoverCount < 2 &&
+                                !navGuard.isLauncherReturnAllowedByGoal(effectiveGoal)
+                            ) {
+                                launcherAutoRecoverCount++
+                                tryLaunchPackage(lockedPkg, blockIfForeground = true)
+                                sleepInterruptible(850L)
+                                val reopenWarn = "UYARI: 'back' aksiyonu '${obs.activeAppName}' (${obs.activePackage}) uygulamasından Ana Ekrana düşürdü! $lockedPkg geri açıldı ve bu görev boyunca 'back' kalıcı olarak kilitlendi. Uygulama içinde ASLA tekrar back basma; aşağı kaydır veya uygulama içi arama çubuğunu/menüleri kullan."
+                                postActionNavWarning = reopenWarn
+                                completedSteps.add("Adım $step: back sonrası ana ekrana düşüldü (${obs.activePackage} -> $postBackPkg), $lockedPkg geri açıldı ve back kilitlendi")
+                                pendingExtraWarning = if (pendingExtraWarning.isNullOrBlank()) reopenWarn else "$pendingExtraWarning\n$reopenWarn"
+                            } else {
+                                val dropWarn = "UYARI: 'back' aksiyonu '${obs.activeAppName}' (${obs.activePackage}) uygulamasından Ana Ekrana düşürdü! Çık-gir döngüsünü önlemek için bu uygulamada 'back' kilitlendi. Uygulamaya tekrar dönüldüğünde ASLA tekrar back basma; uygulama içi arama çubuğunu veya menüleri kullan."
+                                postActionNavWarning = dropWarn
+                                completedSteps.add("Adım $step: back sonrası ana ekrana düşüldü (${obs.activePackage} -> $postBackPkg), back kilitlendi")
+                                pendingExtraWarning = if (pendingExtraWarning.isNullOrBlank()) postActionNavWarning else "$pendingExtraWarning\n$postActionNavWarning"
+                            }
                         }
                     }
                     step++

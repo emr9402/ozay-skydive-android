@@ -572,7 +572,7 @@ class SkydiveEcosystemAndGuardsTest {
 
         // 3) HTML 502 Bad Gateway DOES still fail over cleanly to model #2
         val html502Server = MockGeminiServer { model, _, _ ->
-            if (model == "gemini-3.5-flash-lite") {
+            if (model == "gemini-3.8-flash") {
                 200 to "<html><head><title>502 Bad Gateway</title></head><body>502 Bad Gateway</body></html>"
             } else {
                 200 to wrapCandidateText("""{"action":"done","params":{"speak":"Kurtarıldı"}}""")
@@ -581,7 +581,7 @@ class SkydiveEcosystemAndGuardsTest {
         try {
             val act = callClient("http://127.0.0.1:${html502Server.port}/v1beta/models")
             assertEquals("done", act.action)
-            assertEquals(listOf("gemini-3.5-flash-lite", "gemini-3.8-flash"), html502Server.recorded.map { it.first })
+            assertEquals(listOf("gemini-3.8-flash", "gemini-helium"), html502Server.recorded.map { it.first })
         } finally {
             html502Server.stop()
         }
@@ -721,7 +721,7 @@ class SkydiveEcosystemAndGuardsTest {
             )
             assertEquals("tap_id", act.action)
             assertEquals(1, server.recorded.size)
-            assertEquals("gemini-3.5-flash-lite", server.recorded[0].first)
+            assertEquals("gemini-3.8-flash", server.recorded[0].first)
 
             val reqJson = JSONObject(server.recorded[0].second)
             val systemText = reqJson.getJSONObject("system_instruction")
