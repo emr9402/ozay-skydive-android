@@ -66,10 +66,16 @@ class OzayAccessibilityService : AccessibilityService() {
         private const val CONFIRM_TIMEOUT_SECONDS = 45L
         private const val CONFIRM_VOICE_TIMEOUT_MS = 7000L
         private const val VOICE_SILENCE_COMMIT_MS = 2400L
-        private const val WHATSAPP_SEND_WAIT_MS = 3500L
+        private const val WHATSAPP_SEND_WAIT_MS = WhatsAppAutoSendHelper.SEND_WAIT_TIMEOUT_MS
+        private const val WHATSAPP_SEND_POLL_MS = WhatsAppAutoSendHelper.SEND_POLL_INTERVAL_MS
+        private const val WHATSAPP_SEND_SETTLE_MS = WhatsAppAutoSendHelper.SEND_SETTLE_DELAY_MS
+        private const val WHATSAPP_SEND_VERIFY_MS = WhatsAppAutoSendHelper.SEND_VERIFY_DELAY_MS
         private const val SMS_SEND_WAIT_MS = 3000L
 
-        private val WHATSAPP_PACKAGES = setOf("com.whatsapp", "com.whatsapp.w4b")
+        private val WHATSAPP_PACKAGES = setOf(
+            WhatsAppAutoSendHelper.WHATSAPP_PKG,
+            WhatsAppAutoSendHelper.WHATSAPP_BUSINESS_PKG
+        )
 
         private val APP_ALIASES: Map<String, List<String>> = mapOf(
             "whatsapp" to listOf("com.whatsapp", "com.whatsapp.w4b"),
@@ -1546,6 +1552,203 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun findInstalledWhatsAppPackage(): String? {
+        val installed = HashSet<String>()
+        for (pkg in WHATSAPP_PACKAGES) {
+            try {
+                packageManager.getPackageInfo(pkg, 0)
+                installed.add(pkg)
+            } catch (_: Exception) {
+                try {
+                    if (packageManager.getLaunchIntentForPackage(pkg) != null) {
+                        installed.add(pkg)
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+        return WhatsAppAutoSendHelper.choosePreferredWhatsAppPackage(installed)
+    }
+
+    private fun getPhysicalScreenDimensions(): Pair<Int, Int> {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val wm = getSystemService(WINDOW_SERVICE) as? WindowManager
+                val bounds = wm?.maximumWindowMetrics?.bounds
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    return Pair(bounds.width(), bounds.height())
+                }
+            }
+            val dm = resources.displayMetrics
+            Pair(dm.widthPixels.coerceAtLeast(2), dm.heightPixels.coerceAtLeast(2))
+        } catch (_: Exception) {
+            val dm = resources.displayMetrics
+            Pair(dm.widthPixels.coerceAtLeast(2), dm.heightPixels.coerceAtLeast(2))
+        }
+    }
+
+    private fun getWhatsAppRootNode(): AccessibilityNodeInfo? {
+        try {
+            val directRoot = rootInActiveWindow
+            if (directRoot != null && directRoot.packageName?.toString().orEmpty() in WHATSAPP_PACKAGES) {
+                return directRoot
+            }
+        } catch (_: Exception) {}
+        val activeRoot = getActiveAppRootNode() ?: return null
+        return if (activeRoot.packageName?.toString().orEmpty() in WHATSAPP_PACKAGES) activeRoot else null
+    }
+
+    private data class WhatsAppChatState(
+        val sendButton: AccessibilityNodeInfo?,
+        val sendBounds: Rect?,
+        val entryFound: Boolean,
+        val entryHasText: Boolean
+    )
+
+    private fun inspectWhatsAppChat(root: AccessibilityNodeInfo, screenW: Int, screenH: Int): WhatsAppChatState {
+        var entryFound = false
+        var entryHasText = false
+        var entryBounds: WhatsAppAutoSendHelper.EntryBounds? = null
+        val candidateNodes = ArrayList<AccessibilityNodeInfo>()
+        val candidateMeta = ArrayList<WhatsAppAutoSendHelper.SendButtonCandidate>()
+
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            val nodePkg = node.packageName?.toString().orEmpty()
+            if (nodePkg.isNotEmpty() && nodePkg !in WHATSAPP_PACKAGES) return
+
+            val viewId = node.viewIdResourceName.orEmpty()
+            if (!entryFound && WhatsAppAutoSendHelper.isEntryViewId(viewId)) {
+                entryFound = true
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                if (r.width() > 4 && r.height() > 4) {
+                    entryBounds = WhatsAppAutoSendHelper.EntryBounds(r.left, r.top, r.right, r.bottom)
+                }
+                val isShowingHint = try {
+                    node.isShowingHintText
+                } catch (_: Exception) {
+                    false
+                }
+                val hint = try {
+                    node.hintText?.toString()
+                } catch (_: Exception) {
+                    null
+                }
+                val text = try {
+                    node.text?.toString()
+                } catch (_: Exception) {
+                    null
+                }
+                entryHasText = WhatsAppAutoSendHelper.isEntryTextNonEmpty(text, hint, isShowingHint)
+            }
+
+            if (node.isVisibleToUser && node.isEnabled && !node.isEditable) {
+                val desc = node.contentDescription?.toString().orEmpty()
+                val foldedDesc = TurkishText.foldTrWords(desc)
+                val looksInteresting = WhatsAppAutoSendHelper.isExactSendViewId(viewId) ||
+                    foldedDesc == "gonder" || foldedDesc == "send"
+                if (looksInteresting) {
+                    val r = Rect()
+                    node.getBoundsInScreen(r)
+                    candidateNodes.add(node)
+                    candidateMeta.add(
+                        WhatsAppAutoSendHelper.SendButtonCandidate(
+                            viewId = viewId,
+                            contentDescription = desc,
+                            className = node.className?.toString().orEmpty(),
+                            left = r.left,
+                            top = r.top,
+                            right = r.right,
+                            bottom = r.bottom,
+                            visible = node.isVisibleToUser,
+                            enabled = node.isEnabled,
+                            editable = node.isEditable
+                        )
+                    )
+                }
+            }
+
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i))
+            }
+        }
+
+        walk(root)
+        val bestIdx = WhatsAppAutoSendHelper.selectBestSendButtonIndex(
+            candidates = candidateMeta,
+            entryBounds = entryBounds,
+            screenWidth = screenW,
+            screenHeight = screenH
+        )
+        val bestNode = if (bestIdx in candidateNodes.indices) candidateNodes[bestIdx] else null
+        val bestRect = if (bestIdx in candidateMeta.indices) {
+            val m = candidateMeta[bestIdx]
+            Rect(m.left, m.top, m.right, m.bottom)
+        } else null
+        return WhatsAppChatState(
+            sendButton = bestNode,
+            sendBounds = bestRect,
+            entryFound = entryFound,
+            entryHasText = entryHasText
+        )
+    }
+
+    private fun performClickOnNodeOrAncestor(node: AccessibilityNodeInfo, screenW: Int, screenH: Int): Boolean {
+        val screenArea = (screenW.toLong() * screenH.toLong()).coerceAtLeast(1L)
+        if (node.isClickable) {
+            return try {
+                node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } catch (_: Exception) {
+                false
+            }
+        }
+        var cur: AccessibilityNodeInfo? = try { node.parent } catch (_: Exception) { null }
+        var hops = 0
+        while (cur != null && hops < 4) {
+            val r = Rect()
+            cur.getBoundsInScreen(r)
+            val area = r.width().toLong().coerceAtLeast(0L) * r.height().toLong().coerceAtLeast(0L)
+            if (cur.isClickable && area <= (screenArea * 85L) / 100L) {
+                return try {
+                    cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            cur = try { cur.parent } catch (_: Exception) { null }
+            hops++
+        }
+        return false
+    }
+
+    private fun dispatchTapAndWait(x: Int, y: Int, durationMs: Long = 60L): Boolean {
+        val latch = CountDownLatch(1)
+        val completed = AtomicBoolean(false)
+        return try {
+            val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+            val dispatched = dispatchGesture(
+                GestureDescription.Builder().addStroke(stroke).build(),
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        completed.set(true)
+                        latch.countDown()
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        latch.countDown()
+                    }
+                },
+                null
+            )
+            if (!dispatched) return false
+            try { latch.await(450L, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+            completed.get()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     // === DIRECT INTENT EXECUTORS (WhatsApp, Call, SMS, Playlist/Music, Apps, Hardware) ===
     private fun executeWhatsAppSend(contactQuery: String, message: String): String {
         val target = contactQuery.trim()
@@ -1566,30 +1769,106 @@ class OzayAccessibilityService : AccessibilityService() {
             return "CANCELLED"
         }
 
-        val url = if (message.isNotBlank()) {
-            val encMsg = URLEncoder.encode(message, "UTF-8")
-            "https://api.whatsapp.com/send?phone=${candidate.normalizedPhone}&text=$encMsg"
-        } else {
-            "https://api.whatsapp.com/send?phone=${candidate.normalizedPhone}"
-        }
+        val waPkg = findInstalledWhatsAppPackage()
+            ?: return "⚠ WhatsApp veya WhatsApp Business yüklü değil."
+
+        val url = WhatsAppAutoSendHelper.buildDirectSendUrl(candidate.normalizedPhone, message)
         val uri = Uri.parse(url)
-        val opened = tryStartPackageUri("com.whatsapp", uri) ||
-            tryStartPackageUri("com.whatsapp.w4b", uri) ||
-            tryStartGenericUri(uri)
+        val opened = tryStartPackageUri(waPkg, uri)
         if (!opened) return "⚠ WhatsApp açılamadı."
 
         setStatus("WhatsApp: ${candidate.displayName} açılıyor...", "#38BDF8")
-        if (message.isNotBlank()) {
-            val deadline = SystemClock.elapsedRealtime() + WHATSAPP_SEND_WAIT_MS
-            while (SystemClock.elapsedRealtime() < deadline && !stopFlag.get()) {
-                if (tapWhatsAppSendButton()) {
-                    return "WhatsApp'ta ${candidate.displayName} kişisine mesaj gönderildi!"
-                }
-                sleepInterruptible(200L)
-            }
-            return "${candidate.displayName} sohbeti açıldı ve mesaj yazıldı; gönder butonuna basabilirsin."
+        if (message.isBlank()) {
+            return "WhatsApp'ta ${candidate.displayName} sohbeti açıldı."
         }
-        return "WhatsApp'ta ${candidate.displayName} sohbeti açıldı."
+
+        val (screenW, screenH) = getPhysicalScreenDimensions()
+        // Brief initial pause so Android transitions to the target WhatsApp chat before polling
+        sleepInterruptible(200L)
+        val deadline = SystemClock.elapsedRealtime() + WHATSAPP_SEND_WAIT_MS
+        while (SystemClock.elapsedRealtime() < deadline && !stopFlag.get()) {
+            val root = getWhatsAppRootNode()
+            if (root == null) {
+                sleepInterruptible(WHATSAPP_SEND_POLL_MS)
+                continue
+            }
+
+            val initial = inspectWhatsAppChat(root, screenW, screenH)
+            if (initial.sendButton == null) {
+                sleepInterruptible(WHATSAPP_SEND_POLL_MS)
+                continue
+            }
+
+            // Wait 150ms for WhatsApp layout/animation settle before pressing Send
+            sleepInterruptible(WHATSAPP_SEND_SETTLE_MS)
+            if (stopFlag.get()) return "CANCELLED"
+
+            val settledRoot = getWhatsAppRootNode()
+            if (settledRoot == null) {
+                sleepInterruptible(WHATSAPP_SEND_POLL_MS)
+                continue
+            }
+            val settled = inspectWhatsAppChat(settledRoot, screenW, screenH)
+            if (settled.entryFound && !settled.entryHasText) {
+                return "Mesaj gönderildi"
+            }
+            val sendBtn = settled.sendButton
+            if (sendBtn == null) {
+                sleepInterruptible(WHATSAPP_SEND_POLL_MS)
+                continue
+            }
+
+            // Step 1: ACTION_CLICK on Send button (or nearest clickable ancestor)
+            val actionClickOk = performClickOnNodeOrAncestor(sendBtn, screenW, screenH)
+            if (actionClickOk) {
+                sleepInterruptible(WHATSAPP_SEND_VERIFY_MS)
+                if (stopFlag.get()) return "Mesaj gönderildi"
+            }
+
+            val afterClickRoot = getWhatsAppRootNode()
+            val afterClick = afterClickRoot?.let { inspectWhatsAppChat(it, screenW, screenH) }
+            val followUp = WhatsAppAutoSendHelper.decideAfterActionClick(
+                actionClickSucceeded = actionClickOk,
+                entryFound = afterClick?.entryFound ?: false,
+                entryStillHasText = afterClick?.entryHasText ?: false,
+                sendButtonStillVisible = afterClick?.sendButton != null
+            )
+
+            return when (followUp) {
+                WhatsAppAutoSendHelper.SendFollowUp.DONE_SENT -> "Mesaj gönderildi"
+                WhatsAppAutoSendHelper.SendFollowUp.DONE_UNCONFIRMED ->
+                    "${candidate.displayName} sohbeti açıldı; mesaj gönderilemedi, lütfen kontrol et."
+                WhatsAppAutoSendHelper.SendFollowUp.FALLBACK_GESTURE_TAP -> {
+                    // Step 2 (at most ONCE): dispatchGesture at live exact center of Send button
+                    val freshNode = afterClick?.sendButton ?: sendBtn
+                    val rect = Rect()
+                    try { freshNode.refresh() } catch (_: Exception) {}
+                    freshNode.getBoundsInScreen(rect)
+                    if (rect.width() <= 4 || rect.height() <= 4) {
+                        afterClick?.sendBounds?.let { rect.set(it) }
+                        if (rect.width() <= 4 || rect.height() <= 4) {
+                            settled.sendBounds?.let { rect.set(it) }
+                        }
+                    }
+                    if (rect.width() <= 4 || rect.height() <= 4) {
+                        "${candidate.displayName} sohbeti açıldı; gönder butonu konumu okunamadı."
+                    } else {
+                        val tapped = dispatchTapAndWait(rect.centerX(), rect.centerY())
+                        sleepInterruptible(WHATSAPP_SEND_VERIFY_MS)
+                        val finalRoot = getWhatsAppRootNode()
+                        val finalState = finalRoot?.let { inspectWhatsAppChat(it, screenW, screenH) }
+                        val cleared = finalState != null &&
+                            ((finalState.entryFound && !finalState.entryHasText) || finalState.sendButton == null)
+                        if (cleared || (tapped && (finalState == null || !finalState.entryFound))) {
+                            "Mesaj gönderildi"
+                        } else {
+                            "${candidate.displayName} sohbeti açıldı; lütfen WhatsApp'ı kontrol et."
+                        }
+                    }
+                }
+            }
+        }
+        return "${candidate.displayName} sohbeti açıldı; gönder butonu bulunamadı, lütfen kontrol et."
     }
 
     private fun tryStartPackageUri(pkg: String, uri: Uri): Boolean {
@@ -1644,24 +1923,6 @@ class OzayAccessibilityService : AccessibilityService() {
             if (found != null) return found
         }
         return null
-    }
-
-    private fun tapWhatsAppSendButton(): Boolean {
-        val root = getActiveAppRootNode() ?: return false
-        val rootPkg = root.packageName?.toString().orEmpty()
-        if (rootPkg !in WHATSAPP_PACKAGES) return false
-        val btn = findNodeRecursive(root) { node ->
-            val nodePkg = node.packageName?.toString().orEmpty()
-            if (nodePkg !in WHATSAPP_PACKAGES) return@findNodeRecursive false
-            if (!node.isVisibleToUser || !node.isEnabled || node.isEditable) return@findNodeRecursive false
-            val id = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
-            val desc = TurkishText.foldTrWords(node.contentDescription?.toString().orEmpty())
-            id == "com.whatsapp:id/send" ||
-                id == "com.whatsapp.w4b:id/send" ||
-                desc == "gonder" ||
-                desc == "send"
-        } ?: return false
-        return tapNodeOrBounds(btn)
     }
 
     private fun executeCallContact(contactQuery: String): String {
