@@ -6,9 +6,12 @@ import java.io.File
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
+import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.Locale
 import javax.net.ssl.SSLException
+import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -2457,4 +2460,208 @@ class RecoveryPlanner {
         lastExpectedScreen = ""
     }
 }
+
+object WhatsAppAutoSendHelper {
+    const val WHATSAPP_PKG = "com.whatsapp"
+    const val WHATSAPP_BUSINESS_PKG = "com.whatsapp.w4b"
+
+    const val SEND_WAIT_TIMEOUT_MS = 6000L
+    const val SEND_POLL_INTERVAL_MS = 250L
+    const val SEND_SETTLE_DELAY_MS = 150L
+    const val SEND_VERIFY_DELAY_MS = 300L
+
+    val SEND_BUTTON_IDS: Set<String> = setOf(
+        "com.whatsapp:id/send",
+        "com.whatsapp.w4b:id/send"
+    )
+    val ENTRY_VIEW_IDS: Set<String> = setOf(
+        "com.whatsapp:id/entry",
+        "com.whatsapp.w4b:id/entry"
+    )
+
+    private val VOICE_MIC_ID_HINTS = listOf(
+        "voice_note", "voice_btn", "mic", "record", "audio", "ptt"
+    )
+    private val VOICE_MIC_DESC_HINTS = listOf(
+        "sesli", "mikrofon", "voice", "mic", "kayit", "record"
+    )
+    private val SEND_DESC_EXACT = setOf("gonder", "send")
+    private val ALLOWED_FALLBACK_CLASSES = listOf(
+        "imagebutton", "imageview", "button", "view"
+    )
+
+    data class EntryBounds(
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int
+    ) {
+        val centerX: Int get() = (left + right) / 2
+        val centerY: Int get() = (top + bottom) / 2
+        val height: Int get() = (bottom - top).coerceAtLeast(1)
+    }
+
+    data class SendButtonCandidate(
+        val viewId: String,
+        val contentDescription: String,
+        val className: String,
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+        val visible: Boolean,
+        val enabled: Boolean,
+        val editable: Boolean
+    ) {
+        val centerX: Int get() = (left + right) / 2
+        val centerY: Int get() = (top + bottom) / 2
+        val width: Int get() = right - left
+        val height: Int get() = bottom - top
+    }
+
+    enum class SendFollowUp {
+        DONE_SENT,
+        FALLBACK_GESTURE_TAP,
+        DONE_UNCONFIRMED
+    }
+
+    fun normalizeDigitsOnly(rawPhone: String): String =
+        rawPhone.replace(Regex("[^0-9]"), "")
+
+    fun buildDirectSendUrl(normalizedPhone: String, message: String): String {
+        val digits = normalizeDigitsOnly(normalizedPhone)
+        if (message.isBlank()) {
+            return "https://api.whatsapp.com/send?phone=$digits"
+        }
+        val encoded = URLEncoder.encode(message, "UTF-8").replace("+", "%20")
+        return "https://api.whatsapp.com/send?phone=$digits&text=$encoded"
+    }
+
+    fun choosePreferredWhatsAppPackage(installedPackages: Set<String>): String? {
+        val lower = installedPackages.map { it.trim().lowercase(Locale.ROOT) }.toSet()
+        return when {
+            WHATSAPP_PKG in lower -> WHATSAPP_PKG
+            WHATSAPP_BUSINESS_PKG in lower -> WHATSAPP_BUSINESS_PKG
+            else -> null
+        }
+    }
+
+    fun isExactSendViewId(viewId: String?): Boolean {
+        val id = viewId?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return id in SEND_BUTTON_IDS
+    }
+
+    fun isEntryViewId(viewId: String?): Boolean {
+        val id = viewId?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return id in ENTRY_VIEW_IDS
+    }
+
+    fun isVoiceMicCandidate(viewId: String?, contentDescription: String?): Boolean {
+        val id = viewId?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val desc = TurkishText.foldTrWords(contentDescription.orEmpty())
+        return VOICE_MIC_ID_HINTS.any { id.contains(it) } ||
+            VOICE_MIC_DESC_HINTS.any { desc.contains(it) }
+    }
+
+    fun isAllowedFallbackSendCandidate(
+        candidate: SendButtonCandidate,
+        entryBounds: EntryBounds?,
+        screenWidth: Int,
+        screenHeight: Int
+    ): Boolean {
+        if (!candidate.visible || !candidate.enabled || candidate.editable) return false
+        if (candidate.width <= 4 || candidate.height <= 4) return false
+        if (isVoiceMicCandidate(candidate.viewId, candidate.contentDescription)) return false
+
+        val desc = TurkishText.foldTrWords(candidate.contentDescription)
+        if (desc !in SEND_DESC_EXACT) return false
+
+        val cls = candidate.className.trim().lowercase(Locale.ROOT)
+        if (cls.isNotEmpty() && ALLOWED_FALLBACK_CLASSES.none { cls.contains(it) }) {
+            return false
+        }
+
+        val safeW = screenWidth.coerceAtLeast(2)
+        val safeH = screenHeight.coerceAtLeast(2)
+        // Must sit in the bottom half of the screen
+        if (candidate.centerY < safeH / 2) return false
+
+        // Must sit to the right of the message entry box (or right half if entry bounds unavailable)
+        return if (entryBounds != null && entryBounds.right > entryBounds.left) {
+            val horizontallyRight = candidate.centerX >= entryBounds.right - 20 ||
+                candidate.left >= entryBounds.centerX
+            val verticallyAligned = abs(candidate.centerY - entryBounds.centerY) <=
+                max(entryBounds.height * 2, 220)
+            horizontallyRight && verticallyAligned
+        } else {
+            candidate.centerX >= safeW / 2
+        }
+    }
+
+    fun selectBestSendButtonIndex(
+        candidates: List<SendButtonCandidate>,
+        entryBounds: EntryBounds?,
+        screenWidth: Int,
+        screenHeight: Int
+    ): Int {
+        // Priority (a): exact viewIdResourceName == com.whatsapp:id/send or com.whatsapp.w4b:id/send
+        for (i in candidates.indices) {
+            val c = candidates[i]
+            if (c.visible && c.enabled && !c.editable &&
+                isExactSendViewId(c.viewId) &&
+                !isVoiceMicCandidate(c.viewId, c.contentDescription)
+            ) {
+                return i
+            }
+        }
+        // Priority (b): contentDescription "gönder"/"send" in bottom half right of entry box (never voice mic)
+        for (i in candidates.indices) {
+            if (isAllowedFallbackSendCandidate(candidates[i], entryBounds, screenWidth, screenHeight)) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    fun isEntryTextNonEmpty(
+        rawText: String?,
+        hintText: String?,
+        isShowingHintText: Boolean
+    ): Boolean {
+        if (isShowingHintText) return false
+        val txt = rawText?.trim().orEmpty()
+        if (txt.isEmpty()) return false
+        val hint = hintText?.trim().orEmpty()
+        if (hint.isNotEmpty() && txt.equals(hint, ignoreCase = true)) return false
+        return true
+    }
+
+    fun decideAfterActionClick(
+        actionClickSucceeded: Boolean,
+        entryFound: Boolean,
+        entryStillHasText: Boolean,
+        sendButtonStillVisible: Boolean
+    ): SendFollowUp {
+        if (!actionClickSucceeded) {
+            return if (sendButtonStillVisible && (!entryFound || entryStillHasText)) {
+                SendFollowUp.FALLBACK_GESTURE_TAP
+            } else if (entryFound && !entryStillHasText) {
+                SendFollowUp.DONE_SENT
+            } else {
+                SendFollowUp.DONE_UNCONFIRMED
+            }
+        }
+        // ACTION_CLICK returned true:
+        if (!entryFound) {
+            // Cannot inspect entry box; conservatively treat as sent to guarantee zero double-send
+            return SendFollowUp.DONE_SENT
+        }
+        if (!entryStillHasText || !sendButtonStillVisible) {
+            return SendFollowUp.DONE_SENT
+        }
+        // ACTION_CLICK returned true, yet 300ms later entry still holds text and Send is still visible
+        return SendFollowUp.FALLBACK_GESTURE_TAP
+    }
+}
+
 
