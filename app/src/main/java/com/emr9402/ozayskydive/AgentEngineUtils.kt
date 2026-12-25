@@ -2664,4 +2664,71 @@ object WhatsAppAutoSendHelper {
     }
 }
 
+object UiGestureMath {
+    const val PANEL_SWIPE_EDGE_MARGIN_DP = 28f
+    const val PANEL_SWIPE_MIN_DISTANCE_DP = 110f
+    const val PANEL_SWIPE_MIN_RATIO = 1.8f
 
+    fun isPanelOpenSwipe(
+        startX: Float,
+        endX: Float,
+        startY: Float,
+        endY: Float,
+        screenWidthPx: Float,
+        density: Float
+    ): Boolean {
+        val safeDensity = density.coerceAtLeast(0.5f)
+        val edgePx = PANEL_SWIPE_EDGE_MARGIN_DP * safeDensity
+        val minDistPx = PANEL_SWIPE_MIN_DISTANCE_DP * safeDensity
+        val dx = endX - startX
+        val dy = endY - startY
+        return startX >= edgePx &&
+            startX <= screenWidthPx - edgePx &&
+            dx > minDistPx &&
+            abs(dx) > abs(dy) * PANEL_SWIPE_MIN_RATIO
+    }
+
+    fun isPanelCloseSwipe(
+        startX: Float,
+        endX: Float,
+        startY: Float,
+        endY: Float,
+        density: Float
+    ): Boolean {
+        val safeDensity = density.coerceAtLeast(0.5f)
+        val minDistPx = PANEL_SWIPE_MIN_DISTANCE_DP * safeDensity
+        val dx = endX - startX
+        val dy = endY - startY
+        return dx < -minDistPx && abs(dx) > abs(dy) * PANEL_SWIPE_MIN_RATIO
+    }
+}
+
+object OrbLayoutHelper {
+    const val ORB_SIZE_DP = 46f
+    const val ORB_SNAP_THRESHOLD_DP = 56f
+    const val ORB_EDGE_MARGIN_DP = 10f
+    const val ORB_MIN_TOP_MARGIN_DP = 40f
+    const val ORB_BOTTOM_RESERVE_DP = 120f
+
+    fun computeSmartSnapX(
+        dropX: Int,
+        orbSizePx: Int,
+        screenWidthPx: Int,
+        density: Float
+    ): Int {
+        val safeDensity = density.coerceAtLeast(0.5f)
+        val edgeMargin = (ORB_EDGE_MARGIN_DP * safeDensity).roundToInt()
+        val maxX = (screenWidthPx - orbSizePx - edgeMargin).coerceAtLeast(edgeMargin)
+        val leftDist = dropX.coerceAtLeast(0)
+        val rightDist = (screenWidthPx - (dropX + orbSizePx)).coerceAtLeast(0)
+        val thresholdPx = ORB_SNAP_THRESHOLD_DP * safeDensity
+        return when {
+            leftDist < thresholdPx -> edgeMargin
+            rightDist < thresholdPx -> maxX
+            else -> dropX.coerceIn(edgeMargin, maxX)
+        }
+    }
+
+    fun shouldShowOrbForOrientation(isLandscape: Boolean, overlayWantedByUser: Boolean): Boolean =
+        !isLandscape && overlayWantedByUser
+}
