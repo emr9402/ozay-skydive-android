@@ -2470,6 +2470,10 @@ class OzayAccessibilityService : AccessibilityService() {
             )
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
+        private val drawRect = RectF()
+        private val glowRect = RectF()
+        private val cardRect = RectF()
+        private val arrowPath = Path()
 
         fun setAnnotations(newItems: List<RenderedAnnotation>) {
             items = newItems
@@ -2494,19 +2498,19 @@ class OzayAccessibilityService : AccessibilityService() {
                 val baseRgb = item.strokeColor and 0x00FFFFFF
                 when (item.shape) {
                     "highlight" -> {
-                        val r = RectF(
+                        drawRect.set(
                             (item.left - dp(4)).coerceAtLeast(2f),
                             (item.top - dp(4)).coerceAtLeast(2f),
                             (item.right + dp(4)).coerceAtMost(w - 2f),
                             (item.bottom + dp(4)).coerceAtMost(h - 2f)
                         )
                         fillPaint.color = (0x38 shl 24) or baseRgb
-                        canvas.drawRoundRect(r, dp(12).toFloat(), dp(12).toFloat(), fillPaint)
+                        canvas.drawRoundRect(drawRect, dp(12).toFloat(), dp(12).toFloat(), fillPaint)
                         outlinePaint.strokeWidth = dp(5).toFloat()
-                        canvas.drawRoundRect(r, dp(12).toFloat(), dp(12).toFloat(), outlinePaint)
+                        canvas.drawRoundRect(drawRect, dp(12).toFloat(), dp(12).toFloat(), outlinePaint)
                         strokePaint.color = item.strokeColor
                         strokePaint.strokeWidth = dp(3).toFloat()
-                        canvas.drawRoundRect(r, dp(12).toFloat(), dp(12).toFloat(), strokePaint)
+                        canvas.drawRoundRect(drawRect, dp(12).toFloat(), dp(12).toFloat(), strokePaint)
                     }
                     "arrow" -> {
                         val tx = item.cx
@@ -2543,12 +2547,11 @@ class OzayAccessibilityService : AccessibilityService() {
                         val p1y = ty - (headLen * sin(angle - wingAngle)).toFloat()
                         val p2x = tx - (headLen * cos(angle + wingAngle)).toFloat()
                         val p2y = ty - (headLen * sin(angle + wingAngle)).toFloat()
-                        val arrowPath = Path().apply {
-                            moveTo(tx, ty)
-                            lineTo(p1x, p1y)
-                            lineTo(p2x, p2y)
-                            close()
-                        }
+                        arrowPath.reset()
+                        arrowPath.moveTo(tx, ty)
+                        arrowPath.lineTo(p1x, p1y)
+                        arrowPath.lineTo(p2x, p2y)
+                        arrowPath.close()
                         outlinePaint.strokeWidth = dp(2).toFloat()
                         canvas.drawPath(arrowPath, outlinePaint)
                         fillPaint.color = item.strokeColor
@@ -2561,23 +2564,23 @@ class OzayAccessibilityService : AccessibilityService() {
                     "circle" -> {
                         val halfW = ((item.right - item.left) / 2f).coerceAtLeast(item.radiusPx)
                         val halfH = ((item.bottom - item.top) / 2f).coerceAtLeast(item.radiusPx * 0.8f)
-                        val oval = RectF(
+                        drawRect.set(
                             (item.cx - halfW - dp(6)).coerceAtLeast(4f),
                             (item.cy - halfH - dp(6)).coerceAtLeast(4f),
                             (item.cx + halfW + dp(6)).coerceAtMost(w - 4f),
                             (item.cy + halfH + dp(6)).coerceAtMost(h - 4f)
                         )
-                        val glow = RectF(oval.left - dp(4), oval.top - dp(4), oval.right + dp(4), oval.bottom + dp(4))
+                        glowRect.set(drawRect.left - dp(4), drawRect.top - dp(4), drawRect.right + dp(4), drawRect.bottom + dp(4))
                         strokePaint.color = (0x4D shl 24) or baseRgb
                         strokePaint.strokeWidth = dp(7).toFloat()
-                        canvas.drawOval(glow, strokePaint)
+                        canvas.drawOval(glowRect, strokePaint)
                         outlinePaint.strokeWidth = dp(5).toFloat()
-                        canvas.drawOval(oval, outlinePaint)
+                        canvas.drawOval(drawRect, outlinePaint)
                         strokePaint.color = item.strokeColor
                         strokePaint.strokeWidth = 3.5f * resources.displayMetrics.density
-                        canvas.drawOval(oval, strokePaint)
+                        canvas.drawOval(drawRect, strokePaint)
                         fillPaint.color = item.strokeColor
-                        canvas.drawCircle(oval.right - dp(4), oval.top + dp(4), dp(4).toFloat(), fillPaint)
+                        canvas.drawCircle(drawRect.right - dp(4), drawRect.top + dp(4), dp(4).toFloat(), fillPaint)
                     }
                 }
 
@@ -2604,7 +2607,7 @@ class OzayAccessibilityService : AccessibilityService() {
                     } else {
                         anchorTop.coerceIn(dp(36).toFloat(), (h - cardH - pad).coerceAtLeast(dp(36).toFloat()))
                     }
-                    val cardRect = RectF(cardLeft, cardTop, cardLeft + cardW, cardTop + cardH)
+                    cardRect.set(cardLeft, cardTop, cardLeft + cardW, cardTop + cardH)
                     fillPaint.color = item.bgColor
                     canvas.drawRoundRect(cardRect, dp(14).toFloat(), dp(14).toFloat(), fillPaint)
                     strokePaint.color = item.strokeColor
@@ -3183,7 +3186,7 @@ class OzayAccessibilityService : AccessibilityService() {
     }
 
     private fun readNonHintTextLength(node: AccessibilityNodeInfo): Int {
-        val isHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
+        val isHint = node.isShowingHintText
         return if (isHint) 0 else (node.text?.length ?: 0)
     }
 
@@ -3305,8 +3308,8 @@ class OzayAccessibilityService : AccessibilityService() {
         val verifyNode = if (refreshed) target else (findActiveEditableNode() ?: target)
 
         val actualText = verifyNode.text?.toString()
-        val isShowingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && verifyNode.isShowingHintText
-        val hintText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) verifyNode.hintText?.toString() else null
+        val isShowingHint = verifyNode.isShowingHintText
+        val hintText = verifyNode.hintText?.toString()
         val textOk = TextInputHelper.didTextWriteSucceed(text, actualText, isShowingHint, hintText)
 
         val vid = verifyNode.viewIdResourceName.orEmpty()
@@ -3327,8 +3330,8 @@ class OzayAccessibilityService : AccessibilityService() {
             sleepInterruptible(120L)
             try { verifyNode.refresh() } catch (_: Exception) {}
             val afterText = verifyNode.text?.toString()
-            val afterHintShowing = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && verifyNode.isShowingHintText
-            val afterHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) verifyNode.hintText?.toString() else null
+            val afterHintShowing = verifyNode.isShowingHintText
+            val afterHint = verifyNode.hintText?.toString()
             finalOk = pasted || TextInputHelper.didTextWriteSucceed(text, afterText, afterHintShowing, afterHint)
         }
 
@@ -3525,7 +3528,7 @@ class OzayAccessibilityService : AccessibilityService() {
         act: AgentAction,
         extraContext: String = ""
     ): Boolean {
-        val label = somNode?.label.orEmpty()
+        val label = somNode?.label.orEmpty().ifBlank { act.stepLabel }
         val resId = somNode?.resId.orEmpty()
         val reason = SensitiveActionGuard.getSensitiveReason(label, resId, pkg, act.confirmRequired)
             ?: return true
@@ -3979,6 +3982,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         ShareShotOutcome(msg, pendingConfirmContext = pendingContext)
                     } else {
                         val chooser = Intent.createChooser(intent, "Ekran görüntüsünü paylaş").apply {
+                            clipData = ClipData.newRawUri("skydive_shot", contentUri)
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
                         startActivity(chooser)
@@ -4008,6 +4012,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         startActivity(intent)
                     } else {
                         startActivity(Intent.createChooser(intent, "SMS ile paylaş").apply {
+                            clipData = ClipData.newRawUri("skydive_shot", contentUri)
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                         })
                     }
@@ -4032,6 +4037,7 @@ class OzayAccessibilityService : AccessibilityService() {
                         ShareShotOutcome("Paylaşım ekranı açıldı ($targetApp). Yeni ekranı kontrol ederek devam et.", pendingConfirmContext = pendingContext)
                     } else {
                         startActivity(Intent.createChooser(intent, "Ekran görüntüsünü paylaş").apply {
+                            clipData = ClipData.newRawUri("skydive_shot", contentUri)
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                         })
                         ShareShotOutcome("Sistem paylaşım menüsü açıldı. Yeni ekranı kontrol ederek devam et.", pendingConfirmContext = pendingContext)

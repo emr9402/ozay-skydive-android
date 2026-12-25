@@ -9,6 +9,8 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
 import javax.net.ssl.SSLException
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 class AgentFriendlyException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
 
@@ -205,52 +207,70 @@ object AgentActionParser {
         }
     }
 
-    fun extractFirstJsonObject(rawText: String): String? {
-        val cleaned = stripMarkdownFences(rawText)
-        if (cleaned.isEmpty()) return null
+    private val FENCED_BLOCK_REGEX = Regex("```(?:json)?\\s*(.*?)\\s*```", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
 
-        var i = 0
-        val n = cleaned.length
-        while (i < n) {
-            if (cleaned[i] == '{') {
-                var depth = 0
-                var inString = false
-                var escaped = false
-                var j = i
-                while (j < n) {
-                    val ch = cleaned[j]
-                    if (inString) {
-                        if (escaped) {
-                            escaped = false
-                        } else if (ch == '\\') {
-                            escaped = true
-                        } else if (ch == '"') {
-                            inString = false
-                        }
-                    } else {
-                        when (ch) {
-                            '"' -> inString = true
-                            '{' -> depth++
-                            '}' -> {
-                                depth--
-                                if (depth == 0) {
-                                    val candidate = cleaned.substring(i, j + 1)
-                                    try {
-                                        JSONObject(candidate)
-                                        return candidate
-                                    } catch (_: JSONException) {
+    fun extractFirstJsonObject(rawText: String): String? {
+        if (rawText.isBlank()) return null
+        val sources = ArrayList<String>()
+        for (match in FENCED_BLOCK_REGEX.findAll(rawText)) {
+            val block = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (block.isNotEmpty()) sources.add(block)
+        }
+        val stripped = stripMarkdownFences(rawText)
+        if (stripped.isNotEmpty()) sources.add(stripped)
+        sources.add(rawText.trim())
+
+        var firstValidObject: String? = null
+        for (source in sources) {
+            var i = 0
+            val n = source.length
+            while (i < n) {
+                if (source[i] == '{') {
+                    var depth = 0
+                    var inString = false
+                    var escaped = false
+                    var j = i
+                    while (j < n) {
+                        val ch = source[j]
+                        if (inString) {
+                            if (escaped) {
+                                escaped = false
+                            } else if (ch == '\\') {
+                                escaped = true
+                            } else if (ch == '"') {
+                                inString = false
+                            }
+                        } else {
+                            when (ch) {
+                                '"' -> inString = true
+                                '{' -> depth++
+                                '}' -> {
+                                    depth--
+                                    if (depth == 0) {
+                                        val candidate = source.substring(i, j + 1)
+                                        try {
+                                            val parsed = JSONObject(candidate)
+                                            if (parsed.has("action") && !parsed.isNull("action")) {
+                                                return candidate
+                                            }
+                                            if (firstValidObject == null) {
+                                                firstValidObject = candidate
+                                            }
+                                        } catch (_: JSONException) {
+                                            // keep scanning later '{' positions
+                                        }
                                         break
                                     }
                                 }
                             }
                         }
+                        j++
                     }
-                    j++
                 }
+                i++
             }
-            i++
         }
-        return null
+        return firstValidObject
     }
 
     private fun optStr(primary: JSONObject, fallback: JSONObject, vararg keys: String, default: String = ""): String {
@@ -269,17 +289,38 @@ object AgentActionParser {
         return default
     }
 
+    private fun coerceInt(raw: Any?): Int? = when (raw) {
+        is Number -> raw.toDouble().let { if (it.isFinite()) it.roundToInt() else null }
+        is String -> raw.trim().toDoubleOrNull()?.let { if (it.isFinite()) it.roundToInt() else null }
+        else -> null
+    }
+
+    private fun coerceLong(raw: Any?): Long? = when (raw) {
+        is Number -> raw.toDouble().let { if (it.isFinite()) it.roundToLong() else null }
+        is String -> raw.trim().toDoubleOrNull()?.let { if (it.isFinite()) it.roundToLong() else null }
+        else -> null
+    }
+
+    private fun coerceBool(raw: Any?): Boolean? = when (raw) {
+        is Boolean -> raw
+        is Number -> raw.toDouble().let { if (it.isFinite()) it != 0.0 else null }
+        is String -> when (raw.trim().lowercase(Locale.ROOT)) {
+            "true", "1", "yes", "evet" -> true
+            "false", "0", "no", "hayir", "hayır" -> false
+            else -> null
+        }
+        else -> null
+    }
+
     private fun optIntVal(primary: JSONObject, fallback: JSONObject, vararg keys: String, default: Int): Int {
         for (k in keys) {
             if (primary.has(k) && !primary.isNull(k)) {
-                val v = primary.optInt(k, Int.MIN_VALUE)
-                if (v != Int.MIN_VALUE) return v
+                coerceInt(primary.opt(k))?.let { return it }
             }
         }
         for (k in keys) {
             if (fallback.has(k) && !fallback.isNull(k)) {
-                val v = fallback.optInt(k, Int.MIN_VALUE)
-                if (v != Int.MIN_VALUE) return v
+                coerceInt(fallback.opt(k))?.let { return it }
             }
         }
         return default
@@ -288,14 +329,12 @@ object AgentActionParser {
     private fun optLongVal(primary: JSONObject, fallback: JSONObject, vararg keys: String, default: Long): Long {
         for (k in keys) {
             if (primary.has(k) && !primary.isNull(k)) {
-                val v = primary.optLong(k, Long.MIN_VALUE)
-                if (v != Long.MIN_VALUE) return v
+                coerceLong(primary.opt(k))?.let { return it }
             }
         }
         for (k in keys) {
             if (fallback.has(k) && !fallback.isNull(k)) {
-                val v = fallback.optLong(k, Long.MIN_VALUE)
-                if (v != Long.MIN_VALUE) return v
+                coerceLong(fallback.opt(k))?.let { return it }
             }
         }
         return default
@@ -304,12 +343,12 @@ object AgentActionParser {
     private fun optBoolVal(primary: JSONObject, fallback: JSONObject, vararg keys: String, default: Boolean): Boolean {
         for (k in keys) {
             if (primary.has(k) && !primary.isNull(k)) {
-                return primary.optBoolean(k, default)
+                coerceBool(primary.opt(k))?.let { return it }
             }
         }
         for (k in keys) {
             if (fallback.has(k) && !fallback.isNull(k)) {
-                return fallback.optBoolean(k, default)
+                coerceBool(fallback.opt(k))?.let { return it }
             }
         }
         return default
@@ -958,11 +997,21 @@ object SensitiveActionGuard {
         "gonder", "send", "sms gonder", "mesaj gonder", "resmi gonder", "fotografi gonder"
     )
 
+    private val MESSAGING_SEND_TOKENS = setOf("gonder", "send", "yolla")
+
+    private val CALL_PACKAGE_HINTS = listOf("dialer", "telecom")
+
     private val CALL_ID_SUFFIXES = listOf(
         ":id/dialpad_floating_action_button",
         ":id/call_button",
-        ":id/call_btn"
+        ":id/call_btn",
+        ":id/voice_call",
+        ":id/video_call",
+        ":id/menuitem_call"
     )
+
+    private val EXPLICIT_CALL_PHRASES = listOf("sesli arama", "goruntulu arama")
+    private val DIALER_CALL_LABELS = setOf("ara", "call", "sesli arama", "goruntulu arama")
 
     fun getSensitiveReason(
         label: String,
@@ -994,15 +1043,22 @@ object SensitiveActionGuard {
                 lowerId == "send_media_button" ||
                 lowerId == "send_message_button_icon" ||
                 lowerId == "send_button" ||
-                foldedWords in MESSAGING_SEND_LABELS
+                foldedWords in MESSAGING_SEND_LABELS ||
+                tokens.any { it in MESSAGING_SEND_TOKENS }
             ) {
                 return "Mesaj gönderme onayı"
             }
         }
 
+        val isCallPackage = CALL_PACKAGE_HINTS.any { lowerPkg.contains(it) }
         if (CALL_ID_SUFFIXES.any { lowerId.endsWith(it) } ||
             lowerId == "dialpad_floating_action_button" ||
-            lowerId == "call_button"
+            lowerId == "call_button" ||
+            lowerId == "voice_call" ||
+            lowerId == "video_call" ||
+            lowerId == "menuitem_call" ||
+            EXPLICIT_CALL_PHRASES.any { padded.contains(" $it ") } ||
+            (isCallPackage && foldedWords in DIALER_CALL_LABELS)
         ) {
             return "Arama başlatma onayı"
         }
@@ -1448,7 +1504,7 @@ class AppNavigationGuard {
         }
 
         // Allow 1 recovery open_app from Launcher if back accidentally dropped us out, with an immediate warning
-        if (opensSoFar == 1 && isLauncherPackage(curPkg, defaultLauncherPkg) && targetPkg.isNotEmpty() && targetPkg == lastExitedPkgToLauncher) {
+        if (opensSoFar <= 1 && isLauncherPackage(curPkg, defaultLauncherPkg) && targetPkg.isNotEmpty() && targetPkg == lastExitedPkgToLauncher) {
             return NavDecision(
                 allowed = true,
                 warningForPrompt = "UYARI: Az önce back tuşu seni '$requestedApp' uygulamasından ana ekrana çıkardı. Uygulamaya dönüldüğünde tekrar back basma; aradığın kişi/içerik görünmüyorsa uygulama içi arama çubuğuna / büyüteç ikonuna tap_and_type ile yaz!"

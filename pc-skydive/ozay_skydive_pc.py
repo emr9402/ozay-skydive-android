@@ -32,7 +32,6 @@ import sys
 import tempfile
 import threading
 import time
-import tkinter as tk
 import unittest
 import urllib.error
 import urllib.request
@@ -40,8 +39,14 @@ import webbrowser
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from tkinter import messagebox
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import tkinter as tk
+    from tkinter import messagebox
+except Exception:
+    tk = None  # type: ignore[assignment]
+    messagebox = None  # type: ignore[assignment]
 
 # Opsiyonel / platforma özgü bağımlılıklar (headless Linux import güvenliği)
 try:
@@ -422,7 +427,7 @@ class TurkishText:
 
     @classmethod
     def fold_tr_words(cls, text: str) -> str:
-        folded = (text or "").translate(cls._TR_MAP).lower()
+        folded = (text or "").replace("\u0307", "").translate(cls._TR_MAP).lower()
         folded = re.sub(r"[^a-z0-9\s]+", " ", folded)
         return re.sub(r"\s+", " ", folded).strip()
 
@@ -450,10 +455,19 @@ class LocalShortcutGuard:
         "paylas", "veya", "ama", "fakat", "diye",
         "goster", "nasil", "nerede", "nereden", "isaretle", "ogret", "anlat", "ciz", "tarif",
         "ara", "bul", "indir", "kur", "kapatip", "tikla", "yaz",
+        "ekran", "goruntusu", "goruntu", "screenshot", "ss", "mesaj", "sohbet",
+        "kapat", "sil", "foto", "once", "ile", "oradan", "buradan",
     }
 
     @classmethod
+    def _has_chaining_punctuation(cls, command: str) -> bool:
+        raw = command or ""
+        return any(tok in raw for tok in (",", ";", "\n", "..."))
+
+    @classmethod
     def is_eligible_for_local_shortcut(cls, command: str) -> bool:
+        if cls._has_chaining_punctuation(command):
+            return False
         folded = TurkishText.fold_tr_words(command)
         if not folded:
             return False
@@ -653,21 +667,24 @@ class UserTakeoverDetector:
 
 
 class SensitiveActionGuard:
-    """Gönderme, dosya silme ve ödeme işlemleri öncesi zorunlu onay denetimi."""
+    """Gönderme, dosya silme, arama ve ödeme işlemleri öncesi zorunlu onay denetimi."""
 
     _DELETE_PHRASES = (
-        "kalici sil", "dosyayi sil", "klasoru sil", "cope tasi", "cop kutusu",
-        "shift delete", "rm rf", "rmdir", "del ", "remove item", "delete",
-        "sil", "kaldir", "remove", "recycle", "trash",
+        "kalici sil", "dosyayi sil", "klasoru sil", "dosya sil", "cope tasi",
+        "cop kutusu", "silinecek", "shift delete", "rm rf", "rmdir", "remove item",
     )
+    _DELETE_TOKENS = {"sil", "siliyor", "siliniyor", "silme", "delete", "deleting", "trash", "recycle"}
+
     _PAYMENT_PHRASES = (
-        "satin al", "odeme yap", "odemeyi tamamla", "siparis ver", "siparisi onayla",
-        "ode", "odeme", "checkout", "pay now", "place order", "buy now", "payment", "buy",
+        "satin al", "satin alma", "odeme yap", "odemeyi tamamla", "siparis ver",
+        "siparisi onayla", "checkout", "pay now", "place order", "buy now",
     )
-    _SEND_PHRASES = (
-        "mesaj gonder", "e posta gonder", "eposta gonder", "mail gonder",
-        "gonder", "yolla", "paylas", "send",
-    )
+    _PAYMENT_TOKENS = {"ode", "odeme", "odemeyi", "oduyor", "siparis", "checkout", "pay", "payment", "buy", "purchase"}
+
+    _SEND_TOKENS = {"gonder", "gonderiyor", "gonderiliyor", "gonderme", "yolla", "yollaniyor", "send", "sending"}
+    _SEND_EXCLUDED_TOKENS = {"gonderildi", "gonderilen", "gonderilenler"}
+
+    _CALL_PHRASES = ("sesli arama", "goruntulu arama", "arama yap", "kisiyi ara", "telefon ara")
 
     @classmethod
     def check_action(cls, action: "AgentAction") -> Optional[str]:
@@ -680,7 +697,7 @@ class SensitiveActionGuard:
 
         if act == "hotkey":
             keys_norm = [k.strip().lower() for k in action.keys]
-            if ("shift" in keys_norm and ("delete" in keys_norm or "del" in keys_norm)):
+            if "shift" in keys_norm and ("delete" in keys_norm or "del" in keys_norm):
                 return "Kalıcı dosya silme kısayolu (Shift+Delete) çalıştırılsın mı?"
             if ("ctrl" in keys_norm or "control" in keys_norm) and "enter" in keys_norm:
                 return "Mesaj/e-posta gönderme kısayolu (Ctrl+Enter) çalıştırılsın mı?"
@@ -704,18 +721,15 @@ class SensitiveActionGuard:
                 return f"Mesaj/içerik gönderilsin mi? → '{action.text}'"
 
         if act in {"click", "double_click", "click_and_type"}:
-            # Yalnızca hedef/açıklama doğrudan hassas eyleme işaret ediyorsa durakla
             target_folded = TurkishText.fold_tr_words(f"{action.confirm_text} {action.step_label}")
             target_tokens = set(target_folded.split())
-            if any(p in target_folded for p in ("satin al", "odeme yap", "siparis ver", "checkout", "pay now", "buy now")):
+            if any(p in target_folded for p in cls._PAYMENT_PHRASES) or (target_tokens & cls._PAYMENT_TOKENS):
                 return action.confirm_text or f"Ödeme / satın alma işlemi onaylansın mı? ({action.step_label})"
-            if any(k in target_tokens for k in ("ode", "odeme", "payment")):
-                return action.confirm_text or f"Ödeme işlemi onaylansın mı? ({action.step_label})"
-            if any(p in target_folded for p in ("kalici sil", "cope tasi", "cop kutusu", "silinecek", "dosya sil")):
+            if any(p in target_folded for p in cls._DELETE_PHRASES) or (target_tokens & cls._DELETE_TOKENS):
                 return action.confirm_text or f"Silme işlemi onaylansın mı? ({action.step_label})"
-            if any(k in target_tokens for k in ("sil", "delete", "recycle", "trash")):
-                return action.confirm_text or f"Silme işlemi onaylansın mı? ({action.step_label})"
-            if any(k in target_tokens for k in ("gonder", "yolla", "send")):
+            if any(p in target_folded for p in cls._CALL_PHRASES):
+                return action.confirm_text or f"Arama işlemi onaylansın mı? ({action.step_label})"
+            if (target_tokens & cls._SEND_TOKENS) and not (target_tokens <= cls._SEND_EXCLUDED_TOKENS):
                 return action.confirm_text or f"Gönderme işlemi onaylansın mı? ({action.step_label})"
 
         return None
@@ -766,6 +780,7 @@ def extract_first_json_object(raw: str) -> str:
         candidates_text.append(match.group(1).strip())
     candidates_text.append(text)
 
+    first_valid_snippet: Optional[str] = None
     for source in candidates_text:
         search_from = 0
         while True:
@@ -801,11 +816,16 @@ def extract_first_json_object(raw: str) -> str:
             try:
                 parsed = json.loads(snippet)
                 if isinstance(parsed, dict):
-                    return snippet
+                    if parsed.get("action") is not None and str(parsed.get("action")).strip():
+                        return snippet
+                    if first_valid_snippet is None:
+                        first_valid_snippet = snippet
             except Exception:
                 pass
             search_from = start + 1
 
+    if first_valid_snippet is not None:
+        return first_valid_snippet
     raise ValueError("Model yanıtında geçerli JSON nesnesi bulunamadı.")
 
 
@@ -895,7 +915,9 @@ class AgentActionParser:
         raw_params = obj.get("params")
         params: Dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
 
-        raw_action = cls._opt_str(obj, params, "action", default="wait").lower()
+        raw_action = cls._opt_str(obj, params, "action", default="").lower()
+        if not raw_action:
+            raise ValueError("JSON içinde 'action' alanı eksik.")
         alias_map = {
             "tap": "click",
             "tap_xy": "click",
@@ -1011,7 +1033,9 @@ def compute_visual_grid_hash(gray_16x16: Sequence[int]) -> str:
 
 
 class LoopGuard:
-    """Takılma (aynı ekran / aynı aksiyon döngüsü) koruması."""
+    """Takılma (aynı ekran / aynı aksiyon / ardışık capture döngüsü) koruması."""
+
+    _CAPTURE_ACTIONS = {"capture_shot", "save_screenshot"}
 
     def __init__(self) -> None:
         self._last_screen_sig: Optional[str] = None
@@ -1019,6 +1043,8 @@ class LoopGuard:
         self.unchanged_count: int = 0
         self.same_action_streak: int = 0
         self.last_action_sig: Optional[str] = None
+        self.last_executed_action_name: Optional[str] = None
+        self.last_capture_screen_sig: Optional[str] = None
 
     def observe_screen(self, sig: str) -> int:
         self._current_screen_sig = sig
@@ -1037,6 +1063,21 @@ class LoopGuard:
         else:
             self.last_action_sig = sig
             self.same_action_streak = 1
+
+    def record_executed_action(self, action_name: str) -> None:
+        norm = (action_name or "").strip().lower()
+        self.last_executed_action_name = norm
+        if norm in self._CAPTURE_ACTIONS:
+            self.last_capture_screen_sig = self._current_screen_sig
+
+    def should_block_consecutive_capture(self, action_name: str) -> bool:
+        norm = (action_name or "").strip().lower()
+        return (
+            norm in self._CAPTURE_ACTIONS
+            and self.last_executed_action_name in self._CAPTURE_ACTIONS
+            and self.last_capture_screen_sig is not None
+            and self.last_capture_screen_sig == self._current_screen_sig
+        )
 
     def should_block_repeated_action(self, sig: str) -> bool:
         return self.unchanged_count >= 2 and bool(sig) and sig == self.last_action_sig and self.same_action_streak >= 2
@@ -1615,7 +1656,12 @@ def capture_screen_jpeg_in_memory(bounds: Tuple[int, int, int, int]) -> Tuple[by
         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
     small_gray = img.convert("L").resize((16, 16))
-    visual_hash = compute_visual_grid_hash(list(small_gray.getdata()))
+    pixel_data = (
+        small_gray.get_flattened_data()
+        if hasattr(small_gray, "get_flattened_data")
+        else small_gray.getdata()
+    )
+    visual_hash = compute_visual_grid_hash(list(pixel_data))
 
     if img.width > CAPTURE_MAX_WIDTH:
         ratio = CAPTURE_MAX_WIDTH / float(img.width)
@@ -1631,8 +1677,13 @@ def capture_screen_jpeg_in_memory(bounds: Tuple[int, int, int, int]) -> Tuple[by
 
 
 class GeminiDesktopClient:
-    def __init__(self, config: AppConfig) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        api_base_url: str = "https://generativelanguage.googleapis.com/v1beta/models",
+    ) -> None:
         self.config = config
+        self.api_base_url = api_base_url.rstrip("/")
         self.model_session = ModelChainSession(build_model_chain(config.model))
 
     def reset_model_session(self) -> None:
@@ -1683,7 +1734,7 @@ class GeminiDesktopClient:
         if not api_key:
             raise FatalApiError("API anahtarı eksik. Ayarlardan (⚙) anahtarınızı girin.")
         model = sanitize_model(model_name or self.model_session.current_model)
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        url = f"{self.api_base_url}/{model}:generateContent?key={api_key}"
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
         if _requests is not None:
@@ -1725,7 +1776,12 @@ class GeminiDesktopClient:
             detail = extract_short_server_error(text, f"HTTP {status}")
             raise FatalApiError(f"Gemini isteği başarısız (HTTP {status}): {detail}")
 
-        data = json.loads(text)
+        try:
+            data = json.loads(text)
+        except Exception as exc:
+            raise HttpRetryableError(502, "Sunucu geçersiz JSON gövdesi döndürdü") from exc
+        if not isinstance(data, dict):
+            raise HttpRetryableError(502, "Sunucu geçersiz JSON kökü döndürdü")
         embedded_error = data.get("error")
         if isinstance(embedded_error, dict):
             err_code = int(embedded_error.get("code") or 0)
@@ -1737,12 +1793,13 @@ class GeminiDesktopClient:
             if err_code > 0:
                 raise FatalApiError(f"Gemini isteği başarısız (HTTP {err_code}): {err_msg}")
         candidates = data.get("candidates") or []
-        if not candidates:
-            raise RuntimeError("Gemini boş yanıt döndürdü.")
-        parts = candidates[0].get("content", {}).get("parts") or []
+        if not candidates or not isinstance(candidates[0], dict):
+            raise HttpRetryableError(502, "Gemini boş yanıt döndürdü.")
+        content = candidates[0].get("content") or {}
+        parts = content.get("parts") or [] if isinstance(content, dict) else []
         texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
         if not texts:
-            raise RuntimeError("Gemini metin çıktısı üretmedi.")
+            raise HttpRetryableError(502, "Gemini metin çıktısı üretmedi.")
         return "\n".join(texts)
 
     def request_next_action(
@@ -1845,19 +1902,6 @@ def safe_paste_text(
     except Exception:
         has_prev = False
 
-    if clear_first:
-        hotkey_fn("ctrl", "a")
-        sleep_fn(0.05)
-        press_fn("backspace")
-        sleep_fn(0.05)
-
-    copy_fn(text)
-    sleep_fn(0.06)
-    hotkey_fn("ctrl", "v")
-    if submit:
-        sleep_fn(0.18)
-        press_fn("enter")
-
     def _restore() -> None:
         if has_prev:
             try:
@@ -1865,12 +1909,26 @@ def safe_paste_text(
             except Exception:
                 pass
 
-    if schedule_fn is not None:
-        schedule_fn(CLIPBOARD_RESTORE_DELAY_SEC, _restore)
-    else:
-        timer = threading.Timer(CLIPBOARD_RESTORE_DELAY_SEC, _restore)
-        timer.daemon = True
-        timer.start()
+    try:
+        if clear_first:
+            hotkey_fn("ctrl", "a")
+            sleep_fn(0.05)
+            press_fn("backspace")
+            sleep_fn(0.05)
+
+        copy_fn(text)
+        sleep_fn(0.06)
+        hotkey_fn("ctrl", "v")
+        if submit:
+            sleep_fn(0.18)
+            press_fn("enter")
+    finally:
+        if schedule_fn is not None:
+            schedule_fn(CLIPBOARD_RESTORE_DELAY_SEC, _restore)
+        else:
+            timer = threading.Timer(CLIPBOARD_RESTORE_DELAY_SEC, _restore)
+            timer.daemon = True
+            timer.start()
 
 
 class DesktopExecutor:
@@ -2245,6 +2303,8 @@ class AnnotationOverlayWindow:
     def show_annotations(self, items: Sequence[ScreenAnnotation]) -> None:
         if not items:
             return
+        if tk is None:
+            raise RuntimeError("Arayüz çizim katmanı için 'tkinter' paketi gerekli.")
         self._ensure_window()
         assert self.win is not None and self.canvas is not None
 
@@ -2328,6 +2388,8 @@ class SkydivePillApp:
     ORB_WIDTH = 128
 
     def __init__(self) -> None:
+        if tk is None:
+            raise RuntimeError("Arayüz için 'tkinter' paketi gerekli.")
         enable_windows_dpi_awareness()
         self.cfg_mgr = ConfigManager()
         self.config = self.cfg_mgr.load()
@@ -2842,25 +2904,31 @@ class SkydivePillApp:
             nav_guard = DesktopNavigationGuard()
             recovery = DesktopRecoveryPlanner()
             handed_off_sigs = set()
+            steering_instructions: List[str] = []
             current_plan: List[str] = []
             completed_steps: List[str] = []
             last_action_desc = ""
             pending_extra_warning: Optional[str] = None
             prev_screen_sig: Optional[str] = None
             last_progress = ""
+            step = 1
+            effective_max_steps = MAX_STEPS
 
-            for step in range(1, MAX_STEPS + 1):
-                if self.stop_event.is_set():
-                    return
-
-                # Canlı kullanıcı yönlendirmelerini al (görevi sıfırlamadan enjekte et)
-                steerings: List[str] = []
+            def _drain_steering(step_num: int) -> None:
+                nonlocal effective_max_steps, prev_screen_sig, last_progress, pending_extra_warning
+                added = False
                 while not self.steering_queue.empty():
                     try:
-                        steerings.append(self.steering_queue.get_nowait())
+                        item = self.steering_queue.get_nowait()
                     except queue.Empty:
                         break
-                if steerings:
+                    cleaned = str(item or "").strip()
+                    if not cleaned:
+                        continue
+                    steering_instructions.append(cleaned)
+                    completed_steps.append(f"Adım {step_num}: kullanıcı canlı yönlendirme ekledi -> '{cleaned}'")
+                    added = True
+                if added:
                     loop_guard.reset_on_user_steering()
                     nav_guard.reset_on_user_steering()
                     recovery.reset_on_user_steering_or_handoff()
@@ -2868,6 +2936,13 @@ class SkydivePillApp:
                     prev_screen_sig = None
                     last_progress = ""
                     pending_extra_warning = None
+                    effective_max_steps = min(28, effective_max_steps + 4)
+
+            while step <= effective_max_steps:
+                if self.stop_event.is_set():
+                    return
+
+                _drain_steering(step)
 
                 # Fiziksel fare/klavye devralma kontrolü
                 if not self.handoff_active:
@@ -2883,7 +2958,7 @@ class SkydivePillApp:
                     if self.client.model_session.is_using_fallback
                     else ""
                 )
-                self._set_status(f"Adım {step}/{MAX_STEPS} · Ekran inceleniyor{backup_suffix}...", "#38BDF8")
+                self._set_status(f"Adım {step}/{effective_max_steps} · Ekran inceleniyor{backup_suffix}...", "#38BDF8")
                 self._set_overlays_visible_sync(False)
                 try:
                     jpeg_bytes, visual_hash = capture_screen_jpeg_in_memory(get_virtual_screen_bounds())
@@ -2926,6 +3001,8 @@ class SkydivePillApp:
                     recovery_hint = "\n".join(filter(None, [recovery_hint, pending_extra_warning]))
                     pending_extra_warning = None
 
+                _drain_steering(step)
+
                 def _on_model_switch(next_model: str, status_code: Optional[int]) -> None:
                     code_tag = f" (HTTP {status_code})" if status_code else ""
                     self._set_status(f"🔄 Yedek model: {next_model}{code_tag}", "#FBBF24")
@@ -2933,12 +3010,12 @@ class SkydivePillApp:
                 action = self.client.request_next_action(
                     goal=goal,
                     step=step,
-                    max_steps=MAX_STEPS,
+                    max_steps=effective_max_steps,
                     jpeg_bytes=jpeg_bytes,
                     window_title=win_title,
                     current_plan=current_plan,
                     completed_steps=completed_steps,
-                    steering_instructions=steerings,
+                    steering_instructions=steering_instructions,
                     active_annotations=self.overlay.active_count,
                     stuck_warning=stuck_warning,
                     recovery_hint=recovery_hint,
@@ -2973,11 +3050,21 @@ class SkydivePillApp:
                     last_progress = ""
                     continue
 
+                if loop_guard.should_block_consecutive_capture(action.action):
+                    completed_steps.append(f"Adım {step}: ardışık {action.action} engellendi.")
+                    pending_extra_warning = (
+                        "UYARI: Ekran görüntüsü az önce zaten alındı ve ekran değişmedi. "
+                        "Tekrar capture_shot çağırma; sıradaki adıma geç."
+                    )
+                    step += 1
+                    continue
+
                 if action.action == "open_app":
                     nav_dec = nav_guard.evaluate_open_app(action.app, win_title)
                     if not nav_dec.allowed:
                         completed_steps.append(f"Adım {step}: open_app({action.app}) engellendi ({nav_dec.log_note})")
                         pending_extra_warning = nav_dec.warning_for_prompt
+                        step += 1
                         continue
 
                 action_sig = f"{action.action}:{action.x // 15}:{action.y // 15}:{action.app}:{action.text[:24]}"
@@ -3004,12 +3091,14 @@ class SkydivePillApp:
                         last_progress = ""
                         continue
                     pending_extra_warning = rec_dec.warning_for_prompt
+                    step += 1
                     continue
 
                 if loop_guard.should_block_repeated_action(action_sig):
                     last_action_desc = f"Engellendi ({action.action})"
                     completed_steps.append(f"Adım {step}: Aynı aksiyon tekrarlanmadı.")
                     pending_extra_warning = "UYARI: Aynı aksiyon ekranı değiştirmedi; farklı koordinat, Esc, Ctrl+F/Ctrl+L veya scroll dene."
+                    step += 1
                     continue
 
                 # Zorunlu hassas işlem onayı
@@ -3022,10 +3111,11 @@ class SkydivePillApp:
 
                 speed = ActionSpeedProfile.from_key(self.config.action_speed)
                 pill_label = action.step_label or action.action
-                self._set_status(f"Adım {step}/{MAX_STEPS} · {pill_label}{backup_suffix}", "#34D399")
+                self._set_status(f"Adım {step}/{effective_max_steps} · {pill_label}{backup_suffix}", "#34D399")
 
                 result_note = self.executor.execute(action, speed)
                 loop_guard.record_action(action_sig)
+                loop_guard.record_executed_action(action.action)
                 if action.action == "open_app":
                     nav_guard.record_open_app(action.app)
                 recovery.record_executed(screen_sig, action.action, action_sig, action.expected_screen)
@@ -3039,7 +3129,9 @@ class SkydivePillApp:
                         return
                     time.sleep(0.08)
 
-            self._set_status("Adım sınırına ulaşıldı (20/20).", "#FBBF24")
+                step += 1
+
+            self._set_status(f"Adım sınırına ulaşıldı ({effective_max_steps}/{effective_max_steps}).", "#FBBF24")
         except AgentAbortedError:
             return
         except Exception as exc:
