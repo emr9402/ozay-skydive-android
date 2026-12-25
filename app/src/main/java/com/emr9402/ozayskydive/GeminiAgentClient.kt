@@ -18,6 +18,10 @@ object GeminiAgentClient {
     val MODEL_CHAIN: List<String> = ModelChainExecutor.MODEL_CHAIN
     internal var apiBaseUrl: String = "https://generativelanguage.googleapis.com/v1beta/models"
     private val LEGACY_MODEL_REGEX = Regex("^(models/)?gemini-(1\\.5|2\\.0|2\\.5)\\b", RegexOption.IGNORE_CASE)
+    private val HTML_GATEWAY_ERROR_REGEX = Regex(
+        "\\b(500|502|503|504)\\b|bad gateway|service unavailable|gateway timeout|internal server error",
+        RegexOption.IGNORE_CASE
+    )
 
     private const val SYSTEM_PROMPT =
         "Sen Özay Skydive Android Düşünen Planlayıcı Görsel Ajanısın (Think -> Plan -> Act -> Verify).\n" +
@@ -87,11 +91,12 @@ object GeminiAgentClient {
         "12) Konum Analizi (Zorunlu): Her adımda 'thought' alanında önce 'Şu an hangi uygulamanın hangi ekranındayım ve hedefe gitmek için neye basmalıyım?' sorusunu yanıtla; prompttaki 'Şu anki uygulama: <Ad> (<paket>)' bilgisini mutlaka dikkate al.\n" +
         "13) Aynı Ekrandaki İşlemler: Kullanıcı 'bu ekrandaki şuna bas / bunu sil / buradaki...' dediyse ASLA back veya open_app kullanma; doğrudan mevcut ekrandaki öğeye tap_id, long_press_id veya tap_xy uygula.\n" +
         "14) Bulamazsa Önce Uygulama İçi Arama: Aranan kişi, sohbet, ayar veya içerik ekranda görünmüyorsa (veya 1 kez back ile uygulamanın ana ekranına dönülünce de yoksa), sonsuz kaydırmak ya da tekrar back'e basmak yerine o uygulamadaki arama çubuğuna / büyüteç ikonuna tap_and_type ile aranan ifadeyi yaz, bir sonraki adımda çıkan sonucu görüp tıkla.\n" +
-        "15) Çık-Gir Döngüsü Engeli: Zaten hedef uygulama içindeyken aynı paketi tekrar open_app ile açma ve üst üste back basıp ana ekrana (launcher) düşme; kullanıcı başka bir uygulama istemedikçe aktif uygulamadan çıkma.\n" +
+        "15) Çık-Gir Döngüsü Engeli: Zaten hedef uygulama içindeyken aynı paketi tekrar open_app ile açma (aktif ön plan uygulamasına yapılan open_app engellenir; mevcut ekranda devam et) ve üst üste back basıp ana ekrana (launcher) düşme; kullanıcı başka bir uygulama istemedikçe aktif uygulamadan çıkma.\n" +
         "16) Popup / Reklam / İzin / Klavye Engeli Kurtarma: Beklenmedik reklam, çerez penceresi veya tanıtım kartı çıkarsa önce 'Kapat/Atla/Şimdi değil/✕' düğmesine tap_id ile bas; izin diyalogu hedef için zorunlu değilse reddet, zorunluysa confirm_required=true veya ask_user ile sor; klavye hedef butonu kapatıyorsa gizle veya yukarı kaydır.\n" +
         "17) Kademeli Krizden Çıkma (Loop Breaker): Tıklama ekranı değiştirmediyse aynı yeri ASLA tekrar tıklama. Katman 1: etkileşim yöntemini değiştir (tap_id <-> tap_xy, type_text -> tap_and_type). Katman 2: strateji değiştir (uygulama içi arama tap_and_type, scroll_and_find, search_in_app veya sistem intent'i). Katman 3: hala ilerleme yoksa ask_user ile kullanıcıya devret.\n" +
         "18) Beklenen vs Gerçek Ekran Doğrulaması (Self-Verification): Her aksiyon için 'expected_screen' ve 'progress' (yaklasiyor|ayni|uzaklasti|tamamlandi) doldur. Sonraki turda önceki 'expected_screen' ile gerçek ekranı (actual_screen) karşılaştır; yanlış ekrana düştüysen uygulamadan çık-gir yapmadan uygulama içinden toparla.\n" +
-        "19) Çözülemeyen Engel Devri (Takeover Handoff): CAPTCHA, şifre/parola, OTP/2FA/PIN, boş FLAG_SECURE ekranı veya belirsiz kişi/seçim çıkarsa ASLA rastgele tıklama veya tahmin yapma; ask_user ile kontrolü kullanıcıya devret ve kullanıcı tamamlayınca aynı görevden devam et."
+        "19) Çözülemeyen Engel Devri (Takeover Handoff): CAPTCHA, şifre/parola, OTP/2FA/PIN, boş FLAG_SECURE ekranı veya belirsiz kişi/seçim çıkarsa ASLA rastgele tıklama veya tahmin yapma; ask_user ile kontrolü kullanıcıya devret ve kullanıcı tamamlayınca aynı görevden devam et.\n" +
+        "20) Evrensel Play Store / AppGallery Kategori Navigasyonu: Aktif uygulamanın kategorisine ve Ekosistem Notu'na göre hareket et: (a) Sipariş, yemek, market ve e-ticaret (Yemeksepeti, Getir, Trendyol, Hepsiburada, Migros, Amazon vb.): adres çubuğu, arama, sepet ve filtreyi kullan; sipariş/ödeme onayında ASLA kullanıcı onayı (confirm_required=true) olmadan basma. (b) Sosyal medya (Instagram, TikTok, X, Snapchat, Threads, Facebook, Reddit, Pinterest, YouTube, LinkedIn vb.): alt/üst navigasyon, Keşfet/Arama büyüteci, DM, paylaşım ve profil üzerinden ilerle. (c) Mesajlaşma ve iletişim (WhatsApp, Telegram, Discord, Messenger, Signal, SMS, E-posta, Telefon): sohbet listesi, üst arama çubuğu ve sohbet içi yazma/ekleme/gönderme akışını kullan; ana sohbet listesinde back basma. (d) Diğer tüm Play Store uygulamaları (banka/finans, ulaşım/harita, müzik/video, eğitim/e-Okul/EBA, araçlar, oyunlar, sistem ayarları): mevcut ekranın UI ağacı ve görsel yapısından anlık ekran rolünü çıkar, kaydırmak yerine varsa uygulama içi arama/menü (büyüteç, ☰, ⋮, alt sekmeler) ile hedefe en kısa yoldan git."
 
     fun sanitizeModel(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
@@ -224,7 +229,9 @@ object GeminiAgentClient {
         secureScreenWarning: String?,
         recoveryHint: String?,
         extraWarning: String?,
-        jsonCorrectionHint: String?
+        jsonCorrectionHint: String?,
+        deviceEcosystem: DeviceEcosystem = AppEcosystemKnowledge.detectCurrentDeviceEcosystem(),
+        activeAppCategory: AppCategory = AppCategory.GENERAL
     ): String = buildString {
         append("Kullanıcının Tam Komutu: ").append(goal)
         if (customInstructions.isNotBlank()) {
@@ -238,6 +245,16 @@ object GeminiAgentClient {
         }
         append("\nAdım: ").append(step).append("/").append(maxSteps)
         append("\n").append(AppNavigationGuard.formatActiveAppHeader(activeAppName, activePackage))
+        append("\n").append(
+            AppEcosystemKnowledge.formatContextHeader(
+                deviceEcosystem,
+                activeAppName,
+                activePackage,
+                activeAppCategory
+            )
+        )
+        append("\nKategori Rehberi: ").append(activeAppCategory.navigationHint)
+        append("\nEkosistem Notu: ").append(deviceEcosystem.navigationTip)
         append("\nEkran: ").append(screenInfo)
         append("\nMevcut Plan (plan):")
         if (currentPlan.isEmpty()) {
@@ -336,7 +353,7 @@ object GeminiAgentClient {
             conn.disconnect()
         }
 
-        if (code == 429 || code in 500..599 || code == 404) {
+        if (ModelChainExecutor.isRetryableHttpCode(code)) {
             val detail = AgentErrorFormatter.extractShortServerError(respText, "HTTP $code")
             throw HttpRetryableException(code, detail)
         }
@@ -352,7 +369,10 @@ object GeminiAgentClient {
         val respJson = try {
             JSONObject(respText)
         } catch (e: org.json.JSONException) {
-            throw HttpRetryableException(502, "Sunucu geçersiz JSON gövdesi döndürdü")
+            if (respText.trimStart().startsWith("<") && HTML_GATEWAY_ERROR_REGEX.containsMatchIn(respText)) {
+                throw HttpRetryableException(502, "Sunucu geçersiz HTML yanıtı döndürdü")
+            }
+            throw e
         }
         val embeddedError = respJson.optJSONObject("error")
         if (embeddedError != null) {
@@ -361,7 +381,7 @@ object GeminiAgentClient {
                 embeddedError.toString(),
                 "HTTP $errCode"
             )
-            if (errCode == 429 || errCode in 500..599 || errCode == 404) {
+            if (ModelChainExecutor.isRetryableHttpCode(errCode)) {
                 throw HttpRetryableException(errCode, errMsg)
             }
             if (errCode in 401..403) {
@@ -403,7 +423,9 @@ object GeminiAgentClient {
         sleepFn: (Long) -> Unit = { Thread.sleep(it) },
         shouldAbort: () -> Boolean = { false },
         onModelSwitch: ((nextModel: String, statusCode: Int?) -> Unit)? = null,
-        onRetryStatus: ((String) -> Unit)? = null
+        onRetryStatus: ((String) -> Unit)? = null,
+        deviceEcosystem: DeviceEcosystem = AppEcosystemKnowledge.detectCurrentDeviceEcosystem(),
+        activeAppCategory: AppCategory = AppCategory.GENERAL
     ): AgentAction {
         require(apiKey.isNotEmpty()) { "API anahtarı bulunamadı. Özay sohbetine giriş yap." }
         val base = apiBaseUrl.trimEnd('/')
@@ -437,7 +459,9 @@ object GeminiAgentClient {
                     secureScreenWarning = secureScreenWarning,
                     recoveryHint = recoveryHint,
                     extraWarning = extraWarning,
-                    jsonCorrectionHint = jsonCorrectionHint
+                    jsonCorrectionHint = jsonCorrectionHint,
+                    deviceEcosystem = deviceEcosystem,
+                    activeAppCategory = activeAppCategory
                 )
                 performGeminiHttpPost(endpoint, prompt, screenshotBase64)
             },
@@ -468,7 +492,9 @@ object GeminiAgentClient {
         modelSession: ModelChainSession? = null,
         shouldAbort: () -> Boolean = { false },
         onModelSwitch: ((nextModel: String, statusCode: Int?) -> Unit)? = null,
-        onRetryStatus: ((String) -> Unit)? = null
+        onRetryStatus: ((String) -> Unit)? = null,
+        deviceEcosystem: DeviceEcosystem = AppEcosystemKnowledge.detectCurrentDeviceEcosystem(),
+        activeAppCategory: AppCategory = AppCategory.GENERAL
     ): AgentAction {
         return requestNextActionWithApiKey(
             apiKey = getApiKey(ctx),
@@ -494,7 +520,9 @@ object GeminiAgentClient {
             modelSession = modelSession ?: createModelChainSession(ctx),
             shouldAbort = shouldAbort,
             onModelSwitch = onModelSwitch,
-            onRetryStatus = onRetryStatus
+            onRetryStatus = onRetryStatus,
+            deviceEcosystem = deviceEcosystem,
+            activeAppCategory = activeAppCategory
         )
     }
 }

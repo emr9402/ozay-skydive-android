@@ -190,7 +190,7 @@ class OzayAccessibilityService : AccessibilityService() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     @Volatile
-    private var cachedApps: List<Pair<String, String>> = emptyList()
+    private var cachedInstalledApps: List<InstalledAppInfo> = emptyList()
     private val listeningSession = AtomicBoolean(false)
     private val voiceBuffer = StringBuilder()
     private var pendingPartialChunk = ""
@@ -2072,20 +2072,42 @@ class OzayAccessibilityService : AccessibilityService() {
         return null
     }
 
+    private enum class AppLaunchResult { LAUNCHED, ALREADY_FOREGROUND, NOT_FOUND }
+
     private fun refreshInstalledAppsCache() {
         try {
-            val pm = packageManager
-            val mainIntent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
-            val resolved = pm.queryIntentActivities(mainIntent, 0)
-            cachedApps = resolved.mapNotNull { ri ->
-                val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
-                val lbl = TurkishText.foldTrWords(ri.loadLabel(pm)?.toString().orEmpty())
-                if (lbl.isEmpty()) null else Pair(lbl, pkg)
+            val scanned = AppEcosystemKnowledge.scanInstalledApps(packageManager)
+            cachedInstalledApps = scanned
+            val defaultLauncher = getDefaultLauncherPackage()
+            for (app in scanned) {
+                val cleanPkg = app.packageName.trim()
+                if (cleanPkg.isEmpty()) continue
+                val rawLabel = app.displayName.trim()
+                if (rawLabel.isEmpty()) continue
+                val finalLabel = if (AppNavigationGuard.isLauncherPackage(cleanPkg, defaultLauncher) &&
+                    !app.foldedName.contains("ana ekran") &&
+                    !app.foldedName.contains("launcher")
+                ) {
+                    "$rawLabel (Ana Ekran)"
+                } else {
+                    rawLabel
+                }
+                appLabelCache[cleanPkg] = finalLabel
             }
         } catch (_: Exception) {}
     }
 
-    private fun tryLaunchPackage(pkg: String): Boolean {
+    private fun isPackageInForeground(pkg: String): Boolean {
+        val cleanPkg = pkg.trim()
+        if (cleanPkg.isEmpty()) return false
+        val livePkg = getActiveAppRootNode()?.packageName?.toString().orEmpty().trim()
+        return livePkg.isNotEmpty() && livePkg.equals(cleanPkg, ignoreCase = true)
+    }
+
+    private fun tryLaunchPackage(pkg: String, blockIfForeground: Boolean = true): Boolean {
+        if (blockIfForeground && isPackageInForeground(pkg)) {
+            return false
+        }
         return try {
             packageManager.getLaunchIntentForPackage(pkg)?.let {
                 it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -2097,48 +2119,49 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun launchSingleAppCandidate(rawQuery: String): Boolean {
+    private fun launchSingleAppCandidate(rawQuery: String): AppLaunchResult {
         val qTrim = rawQuery.trim()
-        if (qTrim.isEmpty()) return false
-        if (qTrim.contains(".") && !qTrim.contains(" ") && tryLaunchPackage(qTrim.lowercase(Locale.ROOT))) {
-            return true
+        if (qTrim.isEmpty()) return AppLaunchResult.NOT_FOUND
+        if (qTrim.contains(".") && !qTrim.contains(" ")) {
+            val pkg = qTrim.lowercase(Locale.ROOT)
+            if (isPackageInForeground(pkg)) return AppLaunchResult.ALREADY_FOREGROUND
+            if (tryLaunchPackage(pkg, blockIfForeground = true)) return AppLaunchResult.LAUNCHED
         }
         val q = TurkishText.foldTrWords(qTrim)
-        if (q.isEmpty()) return false
+        if (q.isEmpty()) return AppLaunchResult.NOT_FOUND
 
-        APP_ALIASES[q]?.forEach { pkg ->
-            if (tryLaunchPackage(pkg)) return true
+        val currentActivePkg = getActiveAppRootNode()?.packageName?.toString().orEmpty().trim()
+        APP_ALIASES[q]?.let { candidates ->
+            if (currentActivePkg.isNotBlank() && candidates.any { it.equals(currentActivePkg, ignoreCase = true) }) {
+                return AppLaunchResult.ALREADY_FOREGROUND
+            }
+            for (pkg in candidates) {
+                if (tryLaunchPackage(pkg, blockIfForeground = true)) return AppLaunchResult.LAUNCHED
+            }
+        }
+
+        if (cachedInstalledApps.isEmpty()) refreshInstalledAppsCache()
+        val matched = AppEcosystemKnowledge.findBestMatchingApp(
+            rawQuery = qTrim,
+            installedApps = cachedInstalledApps,
+            preferredCurrentPkg = currentActivePkg,
+            extraAliases = APP_ALIASES
+        )
+        if (matched != null) {
+            if (isPackageInForeground(matched.packageName)) return AppLaunchResult.ALREADY_FOREGROUND
+            if (tryLaunchPackage(matched.packageName, blockIfForeground = true)) return AppLaunchResult.LAUNCHED
         }
 
         if (q == "kamera") {
+            if (currentActivePkg.contains("camera", ignoreCase = true)) {
+                return AppLaunchResult.ALREADY_FOREGROUND
+            }
             try {
                 startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                return true
+                return AppLaunchResult.LAUNCHED
             } catch (_: Exception) {}
         }
-
-        if (cachedApps.isEmpty()) refreshInstalledAppsCache()
-        val apps = cachedApps
-        val exact = apps.firstOrNull { it.first == q }
-        if (exact != null && tryLaunchPackage(exact.second)) return true
-
-        val qTokens = q.split(" ").filter { it.isNotEmpty() }
-        val wholeWordOrPrefix = apps.firstOrNull { (label, _) ->
-            val lTokens = label.split(" ").filter { it.isNotEmpty() }
-            if (qTokens.size == 1) {
-                val qt = qTokens[0]
-                lTokens.any { it == qt } || (qt.length >= 3 && lTokens.any { it.startsWith(qt) })
-            } else {
-                qTokens.all { qt -> lTokens.any { it == qt || (qt.length >= 3 && it.startsWith(qt)) } }
-            }
-        }
-        if (wholeWordOrPrefix != null && tryLaunchPackage(wholeWordOrPrefix.second)) return true
-
-        if (q.length >= 3) {
-            val forwardContains = apps.firstOrNull { it.first.contains(q) }
-            if (forwardContains != null && tryLaunchPackage(forwardContains.second)) return true
-        }
-        return false
+        return AppLaunchResult.NOT_FOUND
     }
 
     private val appLabelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -2187,6 +2210,14 @@ class OzayAccessibilityService : AccessibilityService() {
         val q = TurkishText.foldTrWords(qTrim)
         if (q.isEmpty()) return null
 
+        if (cachedInstalledApps.isEmpty()) refreshInstalledAppsCache()
+        AppEcosystemKnowledge.findBestMatchingApp(
+            rawQuery = qTrim,
+            installedApps = cachedInstalledApps,
+            preferredCurrentPkg = currentActivePkg,
+            extraAliases = APP_ALIASES
+        )?.let { return it.packageName.lowercase(Locale.ROOT) }
+
         APP_ALIASES[q]?.let { candidates ->
             if (currentActivePkg.isNotBlank() && candidates.any { it.equals(currentActivePkg, ignoreCase = true) }) {
                 return currentActivePkg.lowercase(Locale.ROOT)
@@ -2195,25 +2226,6 @@ class OzayAccessibilityService : AccessibilityService() {
                 try { packageManager.getLaunchIntentForPackage(pkg) != null } catch (_: Exception) { false }
             }?.let { return it.lowercase(Locale.ROOT) }
             candidates.firstOrNull()?.let { return it.lowercase(Locale.ROOT) }
-        }
-
-        if (cachedApps.isEmpty()) refreshInstalledAppsCache()
-        val apps = cachedApps
-        apps.firstOrNull { it.first == q }?.let { return it.second.lowercase(Locale.ROOT) }
-
-        val qTokens = q.split(" ").filter { it.isNotEmpty() }
-        apps.firstOrNull { (label, _) ->
-            val lTokens = label.split(" ").filter { it.isNotEmpty() }
-            if (qTokens.size == 1) {
-                val qt = qTokens[0]
-                lTokens.any { it == qt } || (qt.length >= 3 && lTokens.any { it.startsWith(qt) })
-            } else {
-                qTokens.all { qt -> lTokens.any { it == qt || (qt.length >= 3 && it.startsWith(qt)) } }
-            }
-        }?.let { return it.second.lowercase(Locale.ROOT) }
-
-        if (q.length >= 3) {
-            apps.firstOrNull { it.first.contains(q) }?.let { return it.second.lowercase(Locale.ROOT) }
         }
         return null
     }
@@ -2228,12 +2240,19 @@ class OzayAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun launchAppByName(nameOrPkg: String): Boolean {
+    private fun launchAppByNameWithStatus(nameOrPkg: String): AppLaunchResult {
         val fixed = TurkishText.fixSpeechTypos(nameOrPkg.trim())
-        if (launchSingleAppCandidate(fixed)) return true
+        val firstRes = launchSingleAppCandidate(fixed)
+        if (firstRes != AppLaunchResult.NOT_FOUND) return firstRes
         val stripped = TurkishText.stripTurkishAccusative(fixed)
-        if (stripped != fixed && launchSingleAppCandidate(stripped)) return true
-        return false
+        if (stripped != fixed) {
+            return launchSingleAppCandidate(stripped)
+        }
+        return AppLaunchResult.NOT_FOUND
+    }
+
+    private fun launchAppByName(nameOrPkg: String): Boolean {
+        return launchAppByNameWithStatus(nameOrPkg) != AppLaunchResult.NOT_FOUND
     }
 
     private fun tryInstantLocalCommand(goal: String): Boolean {
@@ -2277,10 +2296,13 @@ class OzayAccessibilityService : AccessibilityService() {
                 setStatus("✓ $res", "#34D399")
                 true
             }
-            g == "ekran goruntusu al" || g == "screenshot al" || g == "ss al" -> {
+            LocalShortcutGuard.isLocalScreenshotCommand(g) -> {
                 val activePkg = getActiveAppRootNode()?.packageName?.toString().orEmpty()
                 val (ok, msg) = executeCaptureShot(activePkg, saveToGallery = true)
-                setStatus(if (ok) "✓ $msg" else "⚠ $msg", if (ok) "#34D399" else "#F59E0B")
+                setStatus(
+                    if (ok) "✓ Ekran görüntüsü kaydedildi" else "⚠ $msg",
+                    if (ok) "#34D399" else "#F59E0B"
+                )
                 true
             }
             Regex("^(.+?)\\s+(?:ac|uygulamasini ac)$").matches(g) &&
@@ -2289,11 +2311,18 @@ class OzayAccessibilityService : AccessibilityService() {
                     .replace(Regex("\\s+uygulamasini\\s+ac$"), "")
                     .replace(Regex("\\s+ac$"), "")
                     .trim()
-                if (launchAppByName(appName)) {
-                    setStatus("✓ $appName açıldı", "#34D399")
-                    speak("$appName açıldı.")
-                    true
-                } else false
+                when (launchAppByNameWithStatus(appName)) {
+                    AppLaunchResult.LAUNCHED -> {
+                        setStatus("✓ $appName açıldı", "#34D399")
+                        speak("$appName açıldı.")
+                        true
+                    }
+                    AppLaunchResult.ALREADY_FOREGROUND -> {
+                        setStatus("✓ Zaten $appName içindesin", "#34D399")
+                        true
+                    }
+                    AppLaunchResult.NOT_FOUND -> false
+                }
             }
             else -> false
         }
@@ -2319,6 +2348,35 @@ class OzayAccessibilityService : AccessibilityService() {
         return activeRoot
     }
 
+    private fun getPhysicalScreenSize(): Pair<Int, Int> {
+        val winMgr = wm ?: (getSystemService(WINDOW_SERVICE) as? WindowManager)
+        if (winMgr != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    val bounds = winMgr.maximumWindowMetrics.bounds
+                    if (bounds.width() >= 2 && bounds.height() >= 2) {
+                        return Pair(bounds.width(), bounds.height())
+                    }
+                } catch (_: Exception) {}
+            }
+            try {
+                val metrics = android.util.DisplayMetrics()
+                @Suppress("DEPRECATION")
+                val d: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try { this.display } catch (_: Exception) { null } ?: winMgr.defaultDisplay
+                } else {
+                    winMgr.defaultDisplay
+                }
+                @Suppress("DEPRECATION")
+                d?.getRealMetrics(metrics)
+                if (metrics.widthPixels >= 2 && metrics.heightPixels >= 2) {
+                    return Pair(metrics.widthPixels, metrics.heightPixels)
+                }
+            } catch (_: Exception) {}
+        }
+        return Pair(1080, 2400)
+    }
+
     private data class SomObservation(
         val activePackage: String,
         val activeAppName: String,
@@ -2327,20 +2385,29 @@ class OzayAccessibilityService : AccessibilityService() {
         val nodes: List<SomNode>,
         val passiveTexts: List<String>,
         val uiSummaryText: String,
-        val uiHash: String
+        val uiHash: String,
+        val somNodeRefs: Map<Int, AccessibilityNodeInfo> = emptyMap(),
+        val activeAppCategory: AppCategory = AppCategory.GENERAL
     )
 
     private data class ScreenshotCaptureResult(
         val base64: String?,
         val visualHash: String,
         val isSecureBlack: Boolean,
-        val failureCode: Int
+        val failureCode: Int,
+        val bitmapWidth: Int = 0,
+        val bitmapHeight: Int = 0
     )
 
-    private fun collectSomObservation(): SomObservation {
-        val dm = resources.displayMetrics
-        val sw = dm.widthPixels.coerceAtLeast(2)
-        val sh = dm.heightPixels.coerceAtLeast(2)
+    private fun collectLightScreenSig(): String {
+        val snap = collectSomObservation(includeSummaryAndCategory = false)
+        return "${snap.activePackage}|${snap.uiHash}"
+    }
+
+    private fun collectSomObservation(includeSummaryAndCategory: Boolean = true): SomObservation {
+        val (physW, physH) = getPhysicalScreenSize()
+        val sw = physW.coerceAtLeast(2)
+        val sh = physH.coerceAtLeast(2)
         val root = getActiveAppRootNode()
             ?: return SomObservation(
                 activePackage = "bilinmiyor",
@@ -2350,11 +2417,14 @@ class OzayAccessibilityService : AccessibilityService() {
                 nodes = emptyList(),
                 passiveTexts = emptyList(),
                 uiSummaryText = "Aktif pencere okunamadı.",
-                uiHash = "empty"
+                uiHash = "empty",
+                somNodeRefs = emptyMap(),
+                activeAppCategory = AppCategory.GENERAL
             )
         val pkg = root.packageName?.toString().orEmpty().ifEmpty { "bilinmiyor" }
-        val appName = resolveAppDisplayName(pkg)
+        val appName = if (includeSummaryAndCategory) resolveAppDisplayName(pkg) else ""
         val nodes = ArrayList<SomNode>()
+        val nodeRefs = if (includeSummaryAndCategory) HashMap<Int, AccessibilityNodeInfo>() else null
         val passiveTexts = ArrayList<String>()
         val seenInteractive = HashSet<String>()
         val seenPassive = HashSet<String>()
@@ -2380,9 +2450,10 @@ class OzayAccessibilityService : AccessibilityService() {
                     val cy = ((top + bottom) / 2).coerceIn(1, sh - 1)
                     val dedupKey = "${cx / 16}_${cy / 16}_${resId.take(14)}_${label.take(16)}"
                     if (seenInteractive.add(dedupKey)) {
+                        val nextId = nodes.size + 1
                         nodes.add(
                             SomNode(
-                                id = nodes.size + 1,
+                                id = nextId,
                                 left = left,
                                 top = top,
                                 right = right,
@@ -2400,6 +2471,7 @@ class OzayAccessibilityService : AccessibilityService() {
                                 checked = node.isChecked
                             )
                         )
+                        nodeRefs?.put(nextId, node)
                     }
                 }
             } else if (!interactive && label.length >= 2 && passiveTexts.size < 25) {
@@ -2419,9 +2491,30 @@ class OzayAccessibilityService : AccessibilityService() {
         }
 
         walk(root)
-        val summary = SomFormatter.formatForPrompt(nodes, passiveTexts)
+        val summary = if (includeSummaryAndCategory) SomFormatter.formatForPrompt(nodes, passiveTexts) else ""
         val hash = SomFormatter.computeUiHash(pkg, nodes, passiveTexts)
-        return SomObservation(pkg, appName, sw, sh, nodes, passiveTexts, summary, hash)
+        val activeCategory = if (includeSummaryAndCategory) {
+            AppEcosystemKnowledge.resolveCategoryForPackage(
+                pm = packageManager,
+                pkg = pkg,
+                displayName = appName,
+                installedApps = cachedInstalledApps
+            )
+        } else {
+            AppCategory.GENERAL
+        }
+        return SomObservation(
+            activePackage = pkg,
+            activeAppName = appName,
+            screenWidth = sw,
+            screenHeight = sh,
+            nodes = nodes,
+            passiveTexts = passiveTexts,
+            uiSummaryText = summary,
+            uiHash = hash,
+            somNodeRefs = nodeRefs ?: emptyMap(),
+            activeAppCategory = activeCategory
+        )
     }
 
     private data class RenderedAnnotation(
@@ -2782,6 +2875,8 @@ class OzayAccessibilityService : AccessibilityService() {
         var visualHash = "noshot"
         var isSecure = false
         var failCode = 0
+        var capturedBitmapW = 0
+        var capturedBitmapH = 0
 
         try {
             takeScreenshot(
@@ -2802,6 +2897,8 @@ class OzayAccessibilityService : AccessibilityService() {
 
                                 val origW = sw.width.coerceAtLeast(1)
                                 val origH = sw.height.coerceAtLeast(1)
+                                capturedBitmapW = origW
+                                capturedBitmapH = origH
                                 val targetW = origW.coerceAtMost(SOM_TARGET_WIDTH)
                                 val targetH = (origH * targetW.toFloat() / origW).roundToInt().coerceAtLeast(120)
                                 val rawScaled = Bitmap.createScaledBitmap(sw, targetW, targetH, true)
@@ -2841,7 +2938,7 @@ class OzayAccessibilityService : AccessibilityService() {
                                 if (ScreenFrameAnalyzer.isLikelySecureBlackFrame(sampleRgb)) {
                                     isSecure = true
                                 } else {
-                                    drawSomBadgesOnBitmap(scaled, nodes, screenW, screenH)
+                                    drawSomBadgesOnBitmap(scaled, nodes, origW, origH)
                                     val bos = ByteArrayOutputStream()
                                     scaled.compress(Bitmap.CompressFormat.JPEG, SOM_JPEG_QUALITY, bos)
                                     base64Result = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
@@ -2875,7 +2972,13 @@ class OzayAccessibilityService : AccessibilityService() {
         } finally {
             if (wasVisible) {
                 mainHandler.post {
-                    try { overlayView?.visibility = View.VISIBLE } catch (_: Exception) {}
+                    try {
+                        overlayView?.visibility = View.VISIBLE
+                        if (savedAnnotVisibleForShot) {
+                            annotationOverlayView?.visibility = View.VISIBLE
+                            savedAnnotVisibleForShot = false
+                        }
+                    } catch (_: Exception) {}
                 }
             }
         }
@@ -2884,7 +2987,9 @@ class OzayAccessibilityService : AccessibilityService() {
             base64 = base64Result,
             visualHash = visualHash,
             isSecureBlack = isSecure,
-            failureCode = failCode
+            failureCode = failCode,
+            bitmapWidth = capturedBitmapW,
+            bitmapHeight = capturedBitmapH
         )
     }
 
@@ -3006,12 +3111,190 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun performTap(x: Int, y: Int, durationMs: Long = -1L) {
+    private fun performTap(x: Int, y: Int, durationMs: Long = -1L, showRipple: Boolean = true) {
         val resolvedMs = if (durationMs > 0L) durationMs else GeminiAgentClient.getActionSpeed(this).tapDurationMs
-        showTapRipple(x, y)
+        if (showRipple) showTapRipple(x, y)
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         val stroke = GestureDescription.StrokeDescription(path, 0, resolvedMs)
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    private fun refreshLiveNodeIfValid(ref: AccessibilityNodeInfo?, physW: Int, physH: Int): AccessibilityNodeInfo? {
+        if (ref == null) return null
+        val ok = try { ref.refresh() } catch (_: Exception) { false }
+        if (!ok) return null
+        return try {
+            val r = Rect()
+            ref.getBoundsInScreen(r)
+            if (r.width() > 4 && r.height() > 4 &&
+                r.right > 0 && r.left < physW &&
+                r.bottom > 0 && r.top < physH
+            ) {
+                ref
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun relocateNodeForSom(somNode: SomNode, physW: Int, physH: Int): AccessibilityNodeInfo? {
+        val root = getActiveAppRootNode() ?: return null
+        val rootPkg = try { root.packageName?.toString().orEmpty() } catch (_: Exception) { "" }
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        val r = Rect()
+
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            try {
+                val nPkg = node.packageName?.toString().orEmpty()
+                if (nPkg == packageName && rootPkg != packageName) return
+                node.getBoundsInScreen(r)
+                if (r.width() > 4 && r.height() > 4 &&
+                    r.right > 0 && r.left < physW &&
+                    r.bottom > 0 && r.top < physH
+                ) {
+                    val resId = node.viewIdResourceName?.substringAfterLast("/")?.take(32).orEmpty()
+                    val txt = node.text?.toString()?.trim().orEmpty()
+                    val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                    val label = txt.ifEmpty { desc }
+                    var score = 0
+                    val boundsMatch = abs(r.left - somNode.left) <= 12 &&
+                        abs(r.top - somNode.top) <= 12 &&
+                        abs(r.right - somNode.right) <= 12 &&
+                        abs(r.bottom - somNode.bottom) <= 12
+                    if (boundsMatch) score += 50
+                    if (somNode.resId.isNotEmpty() && resId == somNode.resId) score += 40
+                    if (somNode.label.isNotEmpty() && label.equals(somNode.label, ignoreCase = true)) score += 35
+                    val dist = hypot(
+                        (r.centerX() - somNode.centerX).toDouble(),
+                        (r.centerY() - somNode.centerY).toDouble()
+                    )
+                    if (dist < 60.0) score += 20 else if (dist < 120.0) score += 8
+                    if (node.isClickable == somNode.clickable && node.isEditable == somNode.editable) {
+                        score += 10
+                    }
+                    if (score >= 40 && score > bestScore) {
+                        bestScore = score
+                        bestNode = node
+                    }
+                }
+                val count = node.childCount
+                for (i in 0 until count) {
+                    walk(node.getChild(i))
+                }
+            } catch (_: Exception) {}
+        }
+
+        walk(root)
+        return bestNode
+    }
+
+    private fun resolveLiveNodeCenter(
+        cachedRef: AccessibilityNodeInfo?,
+        somNode: SomNode,
+        physW: Int,
+        physH: Int
+    ): Pair<Int, Int> {
+        val liveNode = refreshLiveNodeIfValid(cachedRef, physW, physH)
+            ?: relocateNodeForSom(somNode, physW, physH)
+        if (liveNode != null) {
+            try {
+                val rect = Rect()
+                liveNode.getBoundsInScreen(rect)
+                if (rect.width() > 4 && rect.height() > 4 &&
+                    rect.right > 0 && rect.left < physW &&
+                    rect.bottom > 0 && rect.top < physH
+                ) {
+                    return Pair(
+                        rect.centerX().coerceIn(1, (physW - 1).coerceAtLeast(1)),
+                        rect.centerY().coerceIn(1, (physH - 1).coerceAtLeast(1))
+                    )
+                }
+            } catch (_: Exception) {}
+        }
+        return Pair(
+            somNode.centerX.coerceIn(1, (physW - 1).coerceAtLeast(1)),
+            somNode.centerY.coerceIn(1, (physH - 1).coerceAtLeast(1))
+        )
+    }
+
+    private fun performPrecisionTapId(
+        somNode: SomNode,
+        cachedRef: AccessibilityNodeInfo?,
+        physW: Int,
+        physH: Int
+    ): Boolean {
+        val liveNode = refreshLiveNodeIfValid(cachedRef, physW, physH)
+            ?: relocateNodeForSom(somNode, physW, physH)
+        val screenArea = physW.toLong().coerceAtLeast(1L) * physH.toLong().coerceAtLeast(1L)
+        val maxContainerArea = (screenArea * 0.85).toLong()
+
+        var targetClickable: AccessibilityNodeInfo? = null
+        if (liveNode != null) {
+            val selfIsClickable = try { liveNode.isClickable } catch (_: Exception) { false }
+            if (selfIsClickable) {
+                targetClickable = liveNode
+            } else {
+                var cur: AccessibilityNodeInfo? = try { liveNode.parent } catch (_: Exception) { null }
+                var hops = 0
+                while (cur != null && hops < 6) {
+                    val curClickable = try { cur.isClickable } catch (_: Exception) { false }
+                    if (curClickable) {
+                        val pr = Rect()
+                        val pArea = try {
+                            cur.getBoundsInScreen(pr)
+                            pr.width().toLong().coerceAtLeast(0L) * pr.height().toLong().coerceAtLeast(0L)
+                        } catch (_: Exception) {
+                            Long.MAX_VALUE
+                        }
+                        if (pArea in 1L..maxContainerArea) {
+                            targetClickable = cur
+                        }
+                        break
+                    }
+                    cur = try { cur.parent } catch (_: Exception) { null }
+                    hops++
+                }
+            }
+        }
+
+        val liveRect = Rect()
+        var hasLiveBounds = false
+        val boundsSource = liveNode ?: targetClickable
+        if (boundsSource != null) {
+            try {
+                boundsSource.getBoundsInScreen(liveRect)
+                if (liveRect.width() > 4 && liveRect.height() > 4 &&
+                    liveRect.right > 0 && liveRect.left < physW &&
+                    liveRect.bottom > 0 && liveRect.top < physH
+                ) {
+                    hasLiveBounds = true
+                }
+            } catch (_: Exception) {}
+        }
+
+        val tapX = (if (hasLiveBounds) liveRect.centerX() else somNode.centerX)
+            .coerceIn(1, (physW - 1).coerceAtLeast(1))
+        val tapY = (if (hasLiveBounds) liveRect.centerY() else somNode.centerY)
+            .coerceIn(1, (physH - 1).coerceAtLeast(1))
+
+        showTapRipple(tapX, tapY)
+        val clickedByNode = if (targetClickable != null) {
+            try {
+                targetClickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            false
+        }
+        if (clickedByNode) return true
+
+        performTap(tapX, tapY, showRipple = false)
+        return false
     }
 
     private fun performDoubleTap(x: Int, y: Int) {
@@ -3038,9 +3321,9 @@ class OzayAccessibilityService : AccessibilityService() {
     }
 
     private fun performSwipe(dir: String) {
-        val dm = resources.displayMetrics
-        val w = dm.widthPixels.toFloat()
-        val h = dm.heightPixels.toFloat()
+        val (physW, physH) = getPhysicalScreenSize()
+        val w = physW.toFloat()
+        val h = physH.toFloat()
         val (x1, y1, x2, y2) = when (dir.lowercase(Locale.ROOT)) {
             "up" -> listOf(w * 0.5f, h * 0.74f, w * 0.5f, h * 0.24f)
             "down" -> listOf(w * 0.5f, h * 0.26f, w * 0.5f, h * 0.76f)
@@ -3796,22 +4079,24 @@ class OzayAccessibilityService : AccessibilityService() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             val ok = takeAndSaveScreenshot()
             return if (ok) {
-                Pair(true, "Sistem ekran görüntüsü alındı (Android 11+ önbellek paylaşımı desteklenmiyor).")
+                Pair(true, "Ekran görüntüsü kaydedildi (sistem yakalama)")
             } else {
                 Pair(false, "Ekran görüntüsü alınamadı.")
             }
         }
 
-        val wasVisible = overlayView?.visibility == View.VISIBLE
+        val wasVisible = overlayView?.visibility == View.VISIBLE || annotationOverlayView?.visibility == View.VISIBLE
         if (wasVisible) {
             setOverlayVisibilitySync(false)
             sleepInterruptible(65L)
         }
 
         val latch = CountDownLatch(1)
+        val timedOut = AtomicBoolean(false)
         val bitmapRef = AtomicReference<Bitmap?>(null)
         var isSecure = false
         var failCode = 0
+        var completed = false
 
         try {
             takeScreenshot(
@@ -3821,8 +4106,13 @@ class OzayAccessibilityService : AccessibilityService() {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         var hw: Bitmap? = null
                         try {
-                            hw = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
-                            screenshot.hardwareBuffer.close()
+                            val buffer = screenshot.hardwareBuffer
+                            if (timedOut.get()) {
+                                buffer.close()
+                                return
+                            }
+                            hw = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                            buffer.close()
                             if (hw != null) {
                                 bitmapRef.set(hw.copy(Bitmap.Config.ARGB_8888, false))
                             }
@@ -3845,13 +4135,26 @@ class OzayAccessibilityService : AccessibilityService() {
                     }
                 }
             )
-            latch.await(2500L, TimeUnit.MILLISECONDS)
+            completed = try {
+                latch.await(2500L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                false
+            }
+            if (!completed) {
+                timedOut.set(true)
+            }
         } catch (_: Exception) {
             failCode = -3
         } finally {
             if (wasVisible) {
                 mainHandler.post {
-                    try { overlayView?.visibility = View.VISIBLE } catch (_: Exception) {}
+                    try {
+                        overlayView?.visibility = View.VISIBLE
+                        if (savedAnnotVisibleForShot) {
+                            annotationOverlayView?.visibility = View.VISIBLE
+                            savedAnnotVisibleForShot = false
+                        }
+                    } catch (_: Exception) {}
                 }
             }
         }
@@ -3861,8 +4164,14 @@ class OzayAccessibilityService : AccessibilityService() {
             try { captured?.recycle() } catch (_: Exception) {}
             return Pair(false, "Güvenli ekran (FLAG_SECURE) nedeniyle ekran görüntüsü alınamadı.")
         }
-        if (captured == null) {
-            return Pair(false, "Ekran görüntüsü alınamadı (kod: $failCode).")
+        if (!completed || failCode != 0 || captured == null) {
+            try { captured?.recycle() } catch (_: Exception) {}
+            val fallbackOk = try { takeAndSaveScreenshot() } catch (_: Exception) { false }
+            return if (fallbackOk) {
+                Pair(true, "Ekran görüntüsü kaydedildi (sistem yakalama)")
+            } else {
+                Pair(false, "Ekran görüntüsü alınamadı (kod: ${if (!completed) -4 else failCode}).")
+            }
         }
 
         return try {
@@ -3900,7 +4209,12 @@ class OzayAccessibilityService : AccessibilityService() {
             }
             Pair(true, "Ekran görüntüsü hafızaya kaydedildi (last_shot.jpg)$suffix")
         } catch (_: Exception) {
-            Pair(false, "Ekran görüntüsü hafızaya kaydedilemedi.")
+            val fallbackOk = try { takeAndSaveScreenshot() } catch (_: Exception) { false }
+            if (fallbackOk) {
+                Pair(true, "Ekran görüntüsü kaydedildi (sistem yakalama)")
+            } else {
+                Pair(false, "Ekran görüntüsü hafızaya kaydedilemedi.")
+            }
         } finally {
             try { captured.recycle() } catch (_: Exception) {}
         }
@@ -3915,8 +4229,15 @@ class OzayAccessibilityService : AccessibilityService() {
     private fun resolvePackageForShare(targetApp: String): String? {
         if (targetApp.isEmpty() || targetApp == "share" || targetApp == "paylas") return null
         APP_ALIASES[targetApp]?.firstOrNull { isPackageInstalled(it) }?.let { return it }
-        if (cachedApps.isEmpty()) refreshInstalledAppsCache()
-        return cachedApps.firstOrNull { it.first == targetApp }?.second?.takeIf { isPackageInstalled(it) }
+        if (cachedInstalledApps.isEmpty()) refreshInstalledAppsCache()
+        val activePkg = getActiveAppRootNode()?.packageName?.toString().orEmpty()
+        val matched = AppEcosystemKnowledge.findBestMatchingApp(
+            rawQuery = targetApp,
+            installedApps = cachedInstalledApps,
+            preferredCurrentPkg = activePkg,
+            extraAliases = APP_ALIASES
+        )
+        return matched?.packageName?.takeIf { isPackageInstalled(it) }
     }
 
     private fun executeShareLastShot(app: String, contactName: String, caption: String): ShareShotOutcome {
@@ -4051,7 +4372,7 @@ class OzayAccessibilityService : AccessibilityService() {
 
     private fun takeAndSaveScreenshot(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
-        val wasVisible = overlayView?.visibility == View.VISIBLE
+        val wasVisible = overlayView?.visibility == View.VISIBLE || annotationOverlayView?.visibility == View.VISIBLE
         if (wasVisible) {
             setOverlayVisibilitySync(false)
             sleepInterruptible(80L)
@@ -4263,7 +4584,9 @@ class OzayAccessibilityService : AccessibilityService() {
                         interruptHint = interruptHint
                     )
                     val loopWarning = loopGuard.buildStuckWarning(lastActionDesc)
-                    val screenInfo = "${obs.screenWidth}x${obs.screenHeight} (koordinatlar 0..1000 normalize)"
+                    val physW = if (shot.bitmapWidth > 0) shot.bitmapWidth else obs.screenWidth
+                    val physH = if (shot.bitmapHeight > 0) shot.bitmapHeight else obs.screenHeight
+                    val screenInfo = "${physW}x${physH} (koordinatlar 0..1000 normalize)"
 
                     drainSteering(step)
 
@@ -4294,7 +4617,9 @@ class OzayAccessibilityService : AccessibilityService() {
                             val codeTag = if (code != null && code > 0) " (HTTP $code)" else ""
                             setStatus("🔄 Yedek model: $nextModel$codeTag", "#FBBF24")
                         },
-                        onRetryStatus = { msg -> setStatus("⏳ $msg", "#FBBF24") }
+                        onRetryStatus = { msg -> setStatus("⏳ $msg", "#FBBF24") },
+                        deviceEcosystem = AppEcosystemKnowledge.detectCurrentDeviceEcosystem(),
+                        activeAppCategory = obs.activeAppCategory
                     )
                     pendingExtraWarning = null
                     lastReportedProgress = act.progress
@@ -4333,12 +4658,25 @@ class OzayAccessibilityService : AccessibilityService() {
                             continue
                         }
                     } else if (act.action == "open_app") {
-                        resolvedOpenAppPkg = resolveTargetPackageForApp(act.app, obs.activePackage)
+                        val liveFgPkg = getActiveAppRootNode()?.packageName?.toString().orEmpty().trim()
+                        val effectiveFgPkg = liveFgPkg.ifEmpty { obs.activePackage }
+                        resolvedOpenAppPkg = resolveTargetPackageForApp(act.app, effectiveFgPkg)
+                        if (!resolvedOpenAppPkg.isNullOrBlank() &&
+                            (resolvedOpenAppPkg.equals(liveFgPkg, ignoreCase = true) ||
+                                resolvedOpenAppPkg.equals(obs.activePackage, ignoreCase = true))
+                        ) {
+                            val sameAppMsg = "Zaten bu uygulamanın içindesin, mevcut ekranda devam et"
+                            completedSteps.add("Adım $step: open_app(${act.app}) engellendi ($sameAppMsg)")
+                            pendingExtraWarning = sameAppMsg
+                            sleepInterruptible(150L)
+                            step++
+                            continue
+                        }
                         val navDec = navGuard.evaluateOpenApp(
                             goal = effectiveGoal,
                             requestedApp = act.app,
                             resolvedTargetPkg = resolvedOpenAppPkg,
-                            activePkg = obs.activePackage,
+                            activePkg = effectiveFgPkg,
                             activeAppName = obs.activeAppName,
                             defaultLauncherPkg = defaultLauncherPkg
                         )
@@ -4429,6 +4767,11 @@ class OzayAccessibilityService : AccessibilityService() {
 
                     // 3. ACT + VERIFY settle timing (scaled by ActionSpeedProfile)
                     val actionStartMs = SystemClock.elapsedRealtime()
+                    val isVerifiableTap = act.action in setOf("tap_id", "tap_xy", "double_tap_xy")
+                    val preTapSig = "${obs.activePackage}|${obs.uiHash}"
+                    val preTapWindowMs = lastWindowChangeMs
+                    val preTapContentMs = lastContentChangeMs
+                    var tapActuallyExecuted = false
                     var minSettleMs = 800L
                     var maxWaitMs = 1300L
 
@@ -4440,8 +4783,16 @@ class OzayAccessibilityService : AccessibilityService() {
                                     setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                     break
                                 }
-                                performTap(node.centerX, node.centerY)
-                                completedSteps.add("Adım $step: tap_id([${act.id}] '${node.label.take(24)}') ok")
+                                val usedActionClick = performPrecisionTapId(
+                                    somNode = node,
+                                    cachedRef = obs.somNodeRefs[node.id],
+                                    physW = physW,
+                                    physH = physH
+                                )
+                                tapActuallyExecuted = true
+                                completedSteps.add(
+                                    "Adım $step: tap_id([${act.id}] '${node.label.take(24)}') ok (${if (usedActionClick) "action_click" else "gesture"})"
+                                )
                             } else {
                                 completedSteps.add("Adım $step: tap_id([${act.id}]) bulunamadı")
                                 minSettleMs = 350L
@@ -4450,14 +4801,15 @@ class OzayAccessibilityService : AccessibilityService() {
                             loopGuard.recordExecutedAction(act.action)
                         }
                         "tap_xy" -> {
-                            val px = NormalizedCoords.toPixelX(act.x, obs.screenWidth)
-                            val py = NormalizedCoords.toPixelY(act.y, obs.screenHeight)
+                            val px = NormalizedCoords.toPixelX(act.x, physW)
+                            val py = NormalizedCoords.toPixelY(act.y, physH)
                             val hitNode = findSomNodeAt(obs.nodes, px, py)
                             if (!confirmTap(hitNode, px, py)) {
                                 setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                 break
                             }
                             performTap(px, py)
+                            tapActuallyExecuted = true
                             completedSteps.add("Adım $step: tap_xy(${act.x},${act.y}) ok")
                             loopGuard.recordExecutedAction(act.action)
                         }
@@ -4468,7 +4820,8 @@ class OzayAccessibilityService : AccessibilityService() {
                                     setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                     break
                                 }
-                                performTap(node.centerX, node.centerY, 600L)
+                                val (lpX, lpY) = resolveLiveNodeCenter(obs.somNodeRefs[node.id], node, physW, physH)
+                                performTap(lpX, lpY, 600L)
                                 completedSteps.add("Adım $step: long_press_id([${act.id}]) ok")
                             } else {
                                 completedSteps.add("Adım $step: long_press_id([${act.id}]) bulunamadı")
@@ -4478,8 +4831,8 @@ class OzayAccessibilityService : AccessibilityService() {
                             loopGuard.recordExecutedAction(act.action)
                         }
                         "long_press_xy" -> {
-                            val px = NormalizedCoords.toPixelX(act.x, obs.screenWidth)
-                            val py = NormalizedCoords.toPixelY(act.y, obs.screenHeight)
+                            val px = NormalizedCoords.toPixelX(act.x, physW)
+                            val py = NormalizedCoords.toPixelY(act.y, physH)
                             val hitNode = findSomNodeAt(obs.nodes, px, py)
                             if (!confirmTap(hitNode, px, py)) {
                                 setStatus("✕ İşlem iptal edildi", "#F59E0B")
@@ -4490,21 +4843,23 @@ class OzayAccessibilityService : AccessibilityService() {
                             loopGuard.recordExecutedAction(act.action)
                         }
                         "double_tap_xy" -> {
-                            val px = NormalizedCoords.toPixelX(act.x, obs.screenWidth)
-                            val py = NormalizedCoords.toPixelY(act.y, obs.screenHeight)
+                            val px = NormalizedCoords.toPixelX(act.x, physW)
+                            val py = NormalizedCoords.toPixelY(act.y, physH)
                             val hitNode = findSomNodeAt(obs.nodes, px, py)
                             if (!confirmTap(hitNode, px, py)) {
                                 setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                 break
                             }
                             performDoubleTap(px, py)
+                            tapActuallyExecuted = true
                             completedSteps.add("Adım $step: double_tap_xy(${act.x},${act.y}) ok")
                             loopGuard.recordExecutedAction(act.action)
                         }
                         "tap_and_type" -> {
                             val node = if (act.id > 0) obs.nodes.firstOrNull { it.id == act.id } else null
-                            val px = node?.centerX ?: NormalizedCoords.toPixelX(act.x, obs.screenWidth)
-                            val py = node?.centerY ?: NormalizedCoords.toPixelY(act.y, obs.screenHeight)
+                            val livePt = node?.let { resolveLiveNodeCenter(obs.somNodeRefs[it.id], it, physW, physH) }
+                            val px = livePt?.first ?: NormalizedCoords.toPixelX(act.x, physW)
+                            val py = livePt?.second ?: NormalizedCoords.toPixelY(act.y, physH)
                             if (act.confirmRequired && !confirmTap(node, px, py)) {
                                 setStatus("✕ İşlem iptal edildi", "#F59E0B")
                                 break
@@ -4552,10 +4907,10 @@ class OzayAccessibilityService : AccessibilityService() {
                         "swipe" -> {
                             if (act.x1 in 0..1000 && act.y1 in 0..1000 && act.x2 in 0..1000 && act.y2 in 0..1000) {
                                 performCustomSwipe(
-                                    NormalizedCoords.toPixelX(act.x1, obs.screenWidth),
-                                    NormalizedCoords.toPixelY(act.y1, obs.screenHeight),
-                                    NormalizedCoords.toPixelX(act.x2, obs.screenWidth),
-                                    NormalizedCoords.toPixelY(act.y2, obs.screenHeight)
+                                    NormalizedCoords.toPixelX(act.x1, physW),
+                                    NormalizedCoords.toPixelY(act.y1, physH),
+                                    NormalizedCoords.toPixelX(act.x2, physW),
+                                    NormalizedCoords.toPixelY(act.y2, physH)
                                 )
                                 completedSteps.add("Adım $step: swipe(${act.x1},${act.y1}->${act.x2},${act.y2})")
                             } else {
@@ -4708,17 +5063,32 @@ class OzayAccessibilityService : AccessibilityService() {
                             maxWaitMs = 1500L
                         }
                         "open_app" -> {
-                            val ok = launchAppByName(act.app)
-                            completedSteps.add("Adım $step: open_app(${act.app})=${if (ok) "ok" else "bulunamadı"}")
-                            loopGuard.recordExecutedAction(act.action)
-                            if (ok) {
-                                navGuard.recordActionExecuted("open_app", obs.activePackage, resolvedOpenAppPkg, act.app)
-                                if (postActionNavWarning != null) {
-                                    pendingExtraWarning = postActionNavWarning
+                            when (launchAppByNameWithStatus(act.app)) {
+                                AppLaunchResult.ALREADY_FOREGROUND -> {
+                                    val sameAppMsg = "Zaten bu uygulamanın içindesin, mevcut ekranda devam et"
+                                    completedSteps.add("Adım $step: open_app(${act.app}) engellendi ($sameAppMsg)")
+                                    pendingExtraWarning = sameAppMsg
+                                    loopGuard.recordExecutedAction(act.action)
+                                    minSettleMs = 350L
+                                    maxWaitMs = 600L
+                                }
+                                AppLaunchResult.LAUNCHED -> {
+                                    completedSteps.add("Adım $step: open_app(${act.app})=ok")
+                                    loopGuard.recordExecutedAction(act.action)
+                                    navGuard.recordActionExecuted("open_app", obs.activePackage, resolvedOpenAppPkg, act.app)
+                                    if (postActionNavWarning != null) {
+                                        pendingExtraWarning = postActionNavWarning
+                                    }
+                                    minSettleMs = 1100L
+                                    maxWaitMs = 1500L
+                                }
+                                AppLaunchResult.NOT_FOUND -> {
+                                    completedSteps.add("Adım $step: open_app(${act.app})=bulunamadı")
+                                    loopGuard.recordExecutedAction(act.action)
+                                    minSettleMs = 700L
+                                    maxWaitMs = 950L
                                 }
                             }
-                            minSettleMs = if (ok) 1100L else 700L
-                            maxWaitMs = if (ok) 1500L else 950L
                         }
                         "open_url" -> {
                             try {
@@ -4856,11 +5226,37 @@ class OzayAccessibilityService : AccessibilityService() {
                         expectedScreen = act.expectedScreen
                     )
 
+                    if (isVerifiableTap && tapActuallyExecuted && !stopFlag.get() && !pendingSteeringWake) {
+                        sleepInterruptible(500L)
+                        val eventsChanged = lastWindowChangeMs > preTapWindowMs || lastContentChangeMs > preTapContentMs
+                        val postTapSig = collectLightScreenSig()
+                        if (!eventsChanged && postTapSig == preTapSig) {
+                            completedSteps.add("Adım $step: 500ms sonra ekran değişmedi (${act.action})")
+                            pendingExtraWarning = "UYARI: ${act.action} aksiyonundan 500ms sonra ekran değişmedi (aynı paket/UI ve yeni pencere/içerik olayı yok). Aynı noktaya körü körüne tekrar tıklama; alternatif buton, farklı koordinat, kaydırma (swipe) veya uygulama içi arama çubuğu dene."
+                        }
+                    }
+
                     waitForScreenToSettle(
                         actionStartMs,
                         speedProfile.scaleMinSettle(minSettleMs),
                         speedProfile.scaleMaxWait(maxWaitMs)
                     )
+
+                    if (act.action == "back" && !stopFlag.get()) {
+                        val postBackPkg = getActiveAppRootNode()?.packageName?.toString().orEmpty().trim()
+                        if (postBackPkg.isNotEmpty() &&
+                            AppNavigationGuard.isLauncherPackage(postBackPkg, defaultLauncherPkg) &&
+                            obs.activePackage.isNotBlank() &&
+                            obs.activePackage != "bilinmiyor" &&
+                            !AppNavigationGuard.isLauncherPackage(obs.activePackage, defaultLauncherPkg)
+                        ) {
+                            navGuard.recordLauncherDropFromBack(obs.activePackage)
+                            val dropWarn = "UYARI: 'back' aksiyonu '${obs.activeAppName}' (${obs.activePackage}) uygulamasından Ana Ekrana düşürdü! Çık-gir döngüsünü önlemek için bu uygulamada 'back' kilitlendi. Uygulamaya tekrar dönüldüğünde ASLA tekrar back basma; uygulama içi arama çubuğunu veya menüleri kullan."
+                            postActionNavWarning = dropWarn
+                            completedSteps.add("Adım $step: back sonrası ana ekrana düşüldü (${obs.activePackage} -> $postBackPkg), back kilitlendi")
+                            pendingExtraWarning = if (pendingExtraWarning.isNullOrBlank()) postActionNavWarning else "$pendingExtraWarning\n$postActionNavWarning"
+                        }
+                    }
                     step++
                 }
             } catch (_: AgentAbortedException) {
