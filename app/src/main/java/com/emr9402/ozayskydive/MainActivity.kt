@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -15,6 +16,8 @@ import android.provider.Settings
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
@@ -61,6 +64,13 @@ class MainActivity : AppCompatActivity() {
 
     private val syncHandler = Handler(Looper.getMainLooper())
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var swipeTracking: Boolean = false
+    private var swipeDownX: Float = 0f
+    private var swipeDownY: Float = 0f
+    private var swipeFromPanel: Boolean = false
+    private var swipeStartedInInput: Boolean = false
+    private val touchRect = Rect()
+    private var panelAnimToken: Int = 0
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -187,7 +197,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (skydivePanel.visibility == View.VISIBLE) {
-                    skydivePanel.visibility = View.GONE
+                    closeSkydivePanelSmooth()
                 } else if (webView.canGoBack()) {
                     webView.goBack()
                 } else {
@@ -344,15 +354,119 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isPointInView(view: View, rawX: Float, rawY: Float): Boolean {
+        if (!view.isShown) return false
+        if (!view.getGlobalVisibleRect(touchRect)) return false
+        return touchRect.contains(rawX.toInt(), rawY.toInt())
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                swipeTracking = ::skydivePanel.isInitialized && ::etKey.isInitialized && ::etQuickCmd.isInitialized
+                swipeDownX = ev.rawX
+                swipeDownY = ev.rawY
+                swipeFromPanel = swipeTracking && skydivePanel.visibility == View.VISIBLE
+                swipeStartedInInput = swipeFromPanel &&
+                    (isPointInView(etKey, ev.rawX, ev.rawY) || isPointInView(etQuickCmd, ev.rawX, ev.rawY))
+            }
+            MotionEvent.ACTION_POINTER_DOWN,
+            MotionEvent.ACTION_CANCEL -> {
+                swipeTracking = false
+            }
+            MotionEvent.ACTION_UP -> {
+                if (swipeTracking) {
+                    swipeTracking = false
+                    val density = resources.displayMetrics.density
+                    val screenWidth = resources.displayMetrics.widthPixels.toFloat()
+                    val shouldOpen = !swipeFromPanel && UiGestureMath.isPanelOpenSwipe(
+                        startX = swipeDownX,
+                        endX = ev.rawX,
+                        startY = swipeDownY,
+                        endY = ev.rawY,
+                        screenWidthPx = screenWidth,
+                        density = density
+                    )
+                    val shouldClose = swipeFromPanel && !swipeStartedInInput && UiGestureMath.isPanelCloseSwipe(
+                        startX = swipeDownX,
+                        endX = ev.rawX,
+                        startY = swipeDownY,
+                        endY = ev.rawY,
+                        density = density
+                    )
+                    if (shouldOpen || shouldClose) {
+                        val cancelEv = MotionEvent.obtain(ev)
+                        try {
+                            cancelEv.action = MotionEvent.ACTION_CANCEL
+                            super.dispatchTouchEvent(cancelEv)
+                        } finally {
+                            cancelEv.recycle()
+                        }
+                        if (shouldOpen) openSkydivePanelSmooth() else closeSkydivePanelSmooth()
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun openSkydivePanelSmooth() {
+        val token = ++panelAnimToken
+        skydivePanel.animate().withEndAction(null).cancel()
+        syncOzayFromWebView()
+        refreshStatus()
+        val panelWidth = skydivePanel.width.takeIf { it > 0 }?.toFloat()
+            ?: resources.displayMetrics.widthPixels.toFloat()
+        if (skydivePanel.visibility != View.VISIBLE) {
+            skydivePanel.translationX = -panelWidth * 0.28f
+            skydivePanel.alpha = 0f
+            skydivePanel.visibility = View.VISIBLE
+        }
+        skydivePanel.animate()
+            .translationX(0f)
+            .alpha(1f)
+            .setDuration(240L)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                if (token != panelAnimToken) return@withEndAction
+                skydivePanel.translationX = 0f
+                skydivePanel.alpha = 1f
+            }
+            .start()
+    }
+
+    private fun closeSkydivePanelSmooth() {
+        val token = ++panelAnimToken
+        skydivePanel.animate().withEndAction(null).cancel()
+        if (skydivePanel.visibility != View.VISIBLE) {
+            skydivePanel.translationX = 0f
+            skydivePanel.alpha = 1f
+            return
+        }
+        val panelWidth = skydivePanel.width.takeIf { it > 0 }?.toFloat()
+            ?: resources.displayMetrics.widthPixels.toFloat()
+        skydivePanel.animate()
+            .translationX(-panelWidth * 0.28f)
+            .alpha(0f)
+            .setDuration(200L)
+            .setInterpolator(AccelerateInterpolator())
+            .withEndAction {
+                if (token != panelAnimToken) return@withEndAction
+                skydivePanel.visibility = View.GONE
+                skydivePanel.translationX = 0f
+                skydivePanel.alpha = 1f
+            }
+            .start()
+    }
+
     private fun setupSkydivePanel() {
         findViewById<View>(R.id.btnOpenSkydive).setOnClickListener {
-            syncOzayFromWebView()
-            refreshStatus()
-            skydivePanel.visibility = View.VISIBLE
+            openSkydivePanelSmooth()
         }
 
         findViewById<View>(R.id.btnCloseSkydive).setOnClickListener {
-            skydivePanel.visibility = View.GONE
+            closeSkydivePanelSmooth()
         }
 
         findViewById<View>(R.id.btnSaveKey).setOnClickListener {
@@ -375,7 +489,7 @@ class MainActivity : AppCompatActivity() {
                 else -> {
                     syncOzayFromWebView()
                     etQuickCmd.text.clear()
-                    skydivePanel.visibility = View.GONE
+                    closeSkydivePanelSmooth()
                     svc.runExternalGoal(cmd)
                 }
             }
@@ -454,7 +568,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 syncOzayFromWebView()
                 svc.toggleOverlay()
-                skydivePanel.visibility = View.GONE
+                closeSkydivePanelSmooth()
             }
         }
     }
@@ -502,6 +616,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        panelAnimToken++
+        if (::skydivePanel.isInitialized) {
+            skydivePanel.animate().withEndAction(null).cancel()
+        }
         stopPeriodicKeySync()
         syncHandler.removeCallbacksAndMessages(null)
     }

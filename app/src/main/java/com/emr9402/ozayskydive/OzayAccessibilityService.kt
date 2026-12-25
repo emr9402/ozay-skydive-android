@@ -3,9 +3,11 @@ package com.emr9402.ozayskydive
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.animation.ValueAnimator
 import android.app.SearchManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -41,9 +43,12 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
@@ -154,6 +159,9 @@ class OzayAccessibilityService : AccessibilityService() {
     private var etOverlayCmd: EditText? = null
     private var isExpanded = false
     private var isInputOpen = false
+    @Volatile
+    private var overlayWantedByUser: Boolean = false
+    private var snapAnimator: ValueAnimator? = null
 
     @Volatile
     private var activeConfirmLatch: CountDownLatch? = null
@@ -236,6 +244,21 @@ class OzayAccessibilityService : AccessibilityService() {
         stopTask()
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        mainHandler.post {
+            val v = overlayView ?: return@post
+            if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                snapAnimator?.cancel()
+                snapAnimator = null
+                v.visibility = View.GONE
+            } else if (newConfig.orientation == Configuration.ORIENTATION_PORTRAIT && overlayWantedByUser) {
+                v.visibility = View.VISIBLE
+                clampOverlayPosition(pillContainer?.visibility == View.VISIBLE, animate = false)
+            }
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         stopTask()
@@ -291,7 +314,10 @@ class OzayAccessibilityService : AccessibilityService() {
 
     fun showOverlay() {
         if (overlayView != null || !Settings.canDrawOverlays(this)) return
+        overlayWantedByUser = true
         val dm = resources.displayMetrics
+        val orbPx = dp(OrbLayoutHelper.ORB_SIZE_DP.toInt())
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -300,20 +326,21 @@ class OzayAccessibilityService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dm.widthPixels - dp(68)
+            x = dm.widthPixels - orbPx - dp(OrbLayoutHelper.ORB_EDGE_MARGIN_DP.toInt())
             y = (dm.heightPixels * 0.28f).toInt()
         }
         overlayParams = params
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            visibility = if (OrbLayoutHelper.shouldShowOrbForOrientation(isLandscape, overlayWantedByUser)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         }
 
-        val orb = TextView(this).apply {
-            text = "✦"
-            textSize = 22f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
+        val orb = FrameLayout(this).apply {
             elevation = dp(10).toFloat()
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
@@ -322,7 +349,14 @@ class OzayAccessibilityService : AccessibilityService() {
                 shape = GradientDrawable.OVAL
                 setStroke(dp(2), Color.parseColor("#AAFFFFFF"))
             }
-            layoutParams = LinearLayout.LayoutParams(dp(54), dp(54))
+            layoutParams = LinearLayout.LayoutParams(orbPx, orbPx)
+            addView(ImageView(this@OzayAccessibilityService).apply {
+                setImageResource(R.drawable.ic_skydive_star)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(0, 0, 0, 0)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+            })
         }
         orbView = orb
 
@@ -567,23 +601,51 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun clampOverlayPosition(expanded: Boolean) {
+    private fun clampOverlayPosition(expanded: Boolean, animate: Boolean = false) {
         val p = overlayParams ?: return
         val v = overlayView ?: return
         val dm = resources.displayMetrics
+        snapAnimator?.cancel()
+        snapAnimator = null
         if (expanded) {
             val maxX = (dm.widthPixels - dp(300)).coerceAtLeast(dp(10))
             p.x = p.x.coerceIn(dp(10), maxX)
             val maxY = (dm.heightPixels - dp(180)).coerceAtLeast(dp(40))
             p.y = p.y.coerceIn(dp(40), maxY)
+            try {
+                wm?.updateViewLayout(v, p)
+            } catch (_: Exception) {}
         } else {
-            p.x = if (p.x + dp(27) < dm.widthPixels / 2) dp(10) else dm.widthPixels - dp(64)
-            val maxY = (dm.heightPixels - dp(120)).coerceAtLeast(dp(40))
-            p.y = p.y.coerceIn(dp(40), maxY)
+            val orbPx = dp(OrbLayoutHelper.ORB_SIZE_DP.toInt())
+            val targetX = OrbLayoutHelper.computeSmartSnapX(p.x, orbPx, dm.widthPixels, resources.displayMetrics.density)
+            val minTopY = dp(OrbLayoutHelper.ORB_MIN_TOP_MARGIN_DP.toInt())
+            val maxY = (dm.heightPixels - dp(OrbLayoutHelper.ORB_BOTTOM_RESERVE_DP.toInt())).coerceAtLeast(minTopY)
+            val targetY = p.y.coerceIn(minTopY, maxY)
+            p.y = targetY
+            if (animate && targetX != p.x) {
+                try {
+                    wm?.updateViewLayout(v, p)
+                } catch (_: Exception) {}
+                snapAnimator = ValueAnimator.ofInt(p.x, targetX).apply {
+                    duration = 180L
+                    interpolator = DecelerateInterpolator()
+                    addUpdateListener { anim ->
+                        val currentView = overlayView ?: return@addUpdateListener
+                        val currentParams = overlayParams ?: return@addUpdateListener
+                        currentParams.x = anim.animatedValue as Int
+                        try {
+                            wm?.updateViewLayout(currentView, currentParams)
+                        } catch (_: Exception) {}
+                    }
+                    start()
+                }
+            } else {
+                p.x = targetX
+                try {
+                    wm?.updateViewLayout(v, p)
+                } catch (_: Exception) {}
+            }
         }
-        try {
-            wm?.updateViewLayout(v, p)
-        } catch (_: Exception) {}
     }
 
     private fun attachDragAndTap(handle: View, root: View, params: WindowManager.LayoutParams, onTap: () -> Unit) {
@@ -595,6 +657,8 @@ class OzayAccessibilityService : AccessibilityService() {
         handle.setOnTouchListener { _, ev ->
             when (ev.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
+                    snapAnimator = null
                     downX = ev.rawX; downY = ev.rawY
                     startX = params.x; startY = params.y
                     moved = false
@@ -613,8 +677,14 @@ class OzayAccessibilityService : AccessibilityService() {
                     if (!moved) {
                         onTap()
                     } else {
-                        clampOverlayPosition(false)
+                        clampOverlayPosition(expanded = false, animate = true)
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    snapAnimator?.cancel()
+                    snapAnimator = null
+                    clampOverlayPosition(expanded = false, animate = moved)
                     true
                 }
                 else -> false
@@ -1239,6 +1309,9 @@ class OzayAccessibilityService : AccessibilityService() {
     }
 
     fun hideOverlay() {
+        overlayWantedByUser = false
+        snapAnimator?.cancel()
+        snapAnimator = null
         cancelPendingConfirm()
         clearAnnotations()
         removeAnnotationOverlay()
@@ -2292,7 +2365,14 @@ class OzayAccessibilityService : AccessibilityService() {
         val latch = CountDownLatch(1)
         mainHandler.post {
             try {
-                v.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+                val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                val shouldShow = OrbLayoutHelper.shouldShowOrbForOrientation(isLandscape, overlayWantedByUser)
+                v.visibility = when {
+                    visible && shouldShow -> View.VISIBLE
+                    visible -> View.GONE
+                    shouldShow -> View.INVISIBLE
+                    else -> View.GONE
+                }
             } catch (_: Exception) {}
             latch.countDown()
         }
