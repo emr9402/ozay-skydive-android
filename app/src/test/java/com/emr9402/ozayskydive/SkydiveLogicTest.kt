@@ -345,7 +345,8 @@ class SkydiveLogicTest {
 
         assertEquals(1, guard.observeScreen("sigA"))
         assertEquals(null, guard.buildStuckWarning("tap_id(1)"))
-        assertFalse(guard.shouldBlockRepeatedAction("tap_id:1"))
+        assertTrue(guard.shouldBlockRepeatedAction("tap_id:1"))
+        assertFalse(guard.shouldBlockRepeatedAction("swipe:up"))
         guard.recordAction("tap_id:1")
 
         assertEquals(2, guard.observeScreen("sigA"))

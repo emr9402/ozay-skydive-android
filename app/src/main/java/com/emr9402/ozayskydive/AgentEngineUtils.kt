@@ -699,6 +699,31 @@ object LocalShortcutGuard {
         "ekran", "goruntusu", "goruntu", "screenshot", "ss"
     )
 
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
+    private val LOCAL_SCREENSHOT_COMMANDS = setOf(
+        "ekran goruntusu cek",
+        "ekran goruntusu al",
+        "ekran goruntusu kaydet",
+        "ekran goruntusunu cek",
+        "ekran goruntusunu al",
+        "ekran goruntusunu kaydet",
+        "ekran resmi cek",
+        "ekran resmi al",
+        "ekran resmini cek",
+        "ekran resmini al",
+        "ss al",
+        "ss cek",
+        "ss kaydet",
+        "screenshot al",
+        "screenshot cek",
+        "screenshot kaydet",
+        "ekran fotografi cek",
+        "ekran fotografi al",
+        "ekran fotografini cek",
+        "ekran fotografini al"
+    )
+
     private fun hasChainingPunctuation(rawGoal: String): Boolean =
         rawGoal.contains(',') || rawGoal.contains(';') || rawGoal.contains('\n') || rawGoal.contains("...")
 
@@ -707,6 +732,11 @@ object LocalShortcutGuard {
         val tokens = foldedWords.split(" ").filter { it.isNotEmpty() }
         if (tokens.isEmpty() || tokens.size > MAX_SHORTCUT_WORDS) return false
         return tokens.none { it in CONJUNCTION_BLOCK_TOKENS }
+    }
+
+    fun isLocalScreenshotCommand(foldedWords: String): Boolean {
+        val normalized = foldedWords.trim().replace(WHITESPACE_REGEX, " ")
+        return normalized in LOCAL_SCREENSHOT_COMMANDS
     }
 
     fun canUseOpenAppShortcut(rawGoal: String, foldedWords: String): Boolean {
@@ -921,10 +951,12 @@ class LoopGuard {
     }
 
     fun shouldBlockRepeatedAction(actionSig: String): Boolean {
-        return consecutiveUnchangedSteps >= 2 &&
-            actionSig.isNotEmpty() &&
-            actionSig == lastActionSig &&
-            sameActionStreak >= 2
+        if (actionSig.isEmpty() || actionSig != lastActionSig) return false
+        val isTapRepeat = actionSig.startsWith("tap_id:") || actionSig.startsWith("tap_xy:")
+        if (isTapRepeat && consecutiveUnchangedSteps >= 1 && sameActionStreak >= 1) {
+            return true
+        }
+        return consecutiveUnchangedSteps >= 2 && sameActionStreak >= 2
     }
 
     fun shouldBlockConsecutiveCapture(actionName: String): Boolean {
@@ -961,8 +993,11 @@ class LoopGuard {
 
 object SensitiveActionGuard {
     private val PURCHASE_PHRASES = listOf(
-        "satin al", "odeme yap", "siparis ver", "siparisi onayla",
-        "buy now", "place order", "confirm order", "pay now"
+        "satin al", "satin almayi onayla", "odeme yap", "odemeyi onayla",
+        "odemeyi tamamla", "odemeye gec", "sepeti onayla", "siparis ver",
+        "siparis olustur", "siparisi tamamla", "siparisi onayla",
+        "buy now", "place order", "confirm order", "confirm purchase",
+        "complete order", "proceed to checkout", "pay now"
     )
     private val PURCHASE_TOKENS = setOf(
         "ode", "havale", "eft", "transfer", "buy", "purchase", "pay", "checkout"
@@ -1320,7 +1355,8 @@ class AppNavigationGuard {
             if (!defaultLauncherPkg.isNullOrBlank() && lower == defaultLauncherPkg.trim().lowercase(Locale.ROOT)) {
                 return true
             }
-            return LAUNCHER_PACKAGE_HINTS.any { lower.contains(it) }
+            return lower in AppEcosystemKnowledge.ALL_ECOSYSTEM_LAUNCHER_PACKAGES ||
+                LAUNCHER_PACKAGE_HINTS.any { lower.contains(it) }
         }
 
         fun knownAppNameForPackage(pkg: String, defaultLauncherPkg: String? = null): String {
@@ -1378,7 +1414,6 @@ class AppNavigationGuard {
     private var lastBackFromUiHash: String = ""
     private var consecutiveBackInSamePkg: Int = 0
     private var uiChangedSinceLastBack: Boolean = true
-    private var navigatedDeeperSinceReentry: Boolean = false
     private val backCausedLauncherExitPkgs = HashSet<String>()
     private var lastExitedPkgToLauncher: String? = null
     private val openAppCountByKey = HashMap<String, Int>()
@@ -1436,7 +1471,7 @@ class AppNavigationGuard {
             )
         }
 
-        if (pkg.isNotEmpty() && pkg in backCausedLauncherExitPkgs && !navigatedDeeperSinceReentry) {
+        if (pkg.isNotEmpty() && pkg in backCausedLauncherExitPkgs) {
             return NavDecision(
                 allowed = false,
                 warningForPrompt = "UYARI: Az önce back tuşu $appDisplay ($pkg) uygulamasından çıkıp ana ekrana düşürdü! Çık-gir döngüsünü önlemek için tekrar back engellendi. Aradığın kişi, sohbet veya içerik ekranda yoksa uygulamadaki arama çubuğuna / büyüteç ikonuna tap_and_type ile aranan ifadeyi yaz.",
@@ -1481,7 +1516,7 @@ class AppNavigationGuard {
         if (alreadyInTarget) {
             return NavDecision(
                 allowed = false,
-                warningForPrompt = "UYARI: Zaten $appDisplay ($curPkg) uygulaması içindesin! Aynı uygulamayı tekrar open_app ile açma; mevcut ekrandaki öğeye tap_id/long_press_id/tap_xy ile dokun veya uygulama içi arama çubuğuna / büyüteç ikonuna tap_and_type ile aranan ifadeyi yaz.",
+                warningForPrompt = "UYARI: Zaten $appDisplay ($curPkg) uygulaması içindesin! Zaten bu uygulamanın içindesin, mevcut ekranda devam et. Aynı uygulamayı tekrar open_app ile açma; mevcut ekrandaki öğeye tap_id/long_press_id/tap_xy ile dokun veya uygulama içi arama çubuğuna / büyüteç ikonuna tap_and_type ile aranan ifadeyi yaz.",
                 logNote = "zaten açık olan $curPkg için open_app engellendi"
             )
         }
@@ -1531,7 +1566,6 @@ class AppNavigationGuard {
             }
             "open_app" -> {
                 consecutiveBackInSamePkg = 0
-                navigatedDeeperSinceReentry = false
                 val key = resolvedTargetPkg?.trim()?.lowercase(Locale.ROOT)?.ifEmpty { null }
                     ?: TurkishText.foldTrWords(requestedApp)
                 if (key.isNotEmpty()) {
@@ -1540,17 +1574,22 @@ class AppNavigationGuard {
             }
             else -> {
                 consecutiveBackInSamePkg = 0
-                if (act in setOf("tap_id", "tap_xy", "tap_and_type", "scroll_and_find", "search_in_app")) {
-                    navigatedDeeperSinceReentry = true
-                }
             }
         }
+    }
+
+    fun recordLauncherDropFromBack(exitedPkg: String) {
+        val pkg = exitedPkg.trim().lowercase(Locale.ROOT)
+        if (pkg.isEmpty() || pkg == "bilinmiyor" || isLauncherPackage(pkg)) return
+        backCausedLauncherExitPkgs.add(pkg)
+        lastExitedPkgToLauncher = pkg
+        consecutiveBackInSamePkg = 0
+        lastExecutedAction = "back"
     }
 
     fun resetOnUserSteering() {
         consecutiveBackInSamePkg = 0
         uiChangedSinceLastBack = true
-        navigatedDeeperSinceReentry = false
         backCausedLauncherExitPkgs.clear()
         lastExitedPkgToLauncher = null
         openAppCountByKey.clear()
@@ -1597,7 +1636,10 @@ object ModelChainExecutor {
         "gemini-3.6-flash",
         "gemini-3.1-flash-lite"
     )
+    val RETRYABLE_HTTP_CODES: Set<Int> = setOf(429, 500, 502, 503, 504)
     const val SWITCH_DELAY_MS: Long = 600L
+
+    fun isRetryableHttpCode(code: Int): Boolean = code in RETRYABLE_HTTP_CODES
 
     private val LEGACY_REGEX = Regex("^(models/)?gemini-(1\\.5|2\\.0|2\\.5)\\b", RegexOption.IGNORE_CASE)
 
@@ -1660,7 +1702,7 @@ object ModelChainExecutor {
                         e.message.orEmpty(),
                         "HTTP $code"
                     )
-                    if (code != 429 && code !in 500..599 && code != 404) {
+                    if (!isRetryableHttpCode(code)) {
                         throw AgentFriendlyException("Sunucu yanıt vermedi (HTTP $code): $detail", e)
                     }
                     lastStatusCode = code
