@@ -19,6 +19,7 @@ import android.view.View
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -71,6 +72,8 @@ class MainActivity : AppCompatActivity() {
     private var swipeStartedInInput: Boolean = false
     private val touchRect = Rect()
     private var panelAnimToken: Int = 0
+    private var webPageLoaded = false
+    private var pendingFocusChatInput = false
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -189,6 +192,7 @@ class MainActivity : AppCompatActivity() {
         applyModernTheme()
         setupWebView()
         setupSkydivePanel()
+        handleWidgetIntent(intent)
 
         UpdateChecker.checkForUpdates(this, silent = true) { label, hasUpdate ->
             applyUpdateBadge(label, hasUpdate)
@@ -205,6 +209,97 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleWidgetIntent(intent)
+    }
+
+    private fun handleWidgetIntent(intent: Intent?) {
+        if (intent == null) return
+        val openChat = intent.getBooleanExtra(OzayWidgetProvider.EXTRA_OPEN_CHAT, false)
+        val triggerVoice = intent.getBooleanExtra(OzayWidgetProvider.EXTRA_TRIGGER_SKYDIVE_VOICE, false)
+        val toggleOrb = intent.getBooleanExtra(OzayWidgetProvider.EXTRA_TOGGLE_SKYDIVE_ORB, false)
+
+        if (openChat) intent.removeExtra(OzayWidgetProvider.EXTRA_OPEN_CHAT)
+        if (triggerVoice) intent.removeExtra(OzayWidgetProvider.EXTRA_TRIGGER_SKYDIVE_VOICE)
+        if (toggleOrb) intent.removeExtra(OzayWidgetProvider.EXTRA_TOGGLE_SKYDIVE_ORB)
+
+        if (openChat) {
+            if (skydivePanel.visibility == View.VISIBLE) {
+                closeSkydivePanelSmooth()
+            }
+            if (webPageLoaded) {
+                syncHandler.postDelayed({
+                    if (!isFinishing && !isDestroyed) {
+                        focusWebChatInput()
+                    }
+                }, 120L)
+            } else {
+                pendingFocusChatInput = true
+            }
+        }
+
+        if (triggerVoice) {
+            val svc = OzayAccessibilityService.instance
+            val hasMic = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasOverlay = Settings.canDrawOverlays(this)
+            if (svc != null && hasMic && hasOverlay) {
+                syncOzayFromWebView()
+                svc.triggerVoiceFromWidget()
+            } else {
+                val missing = buildList {
+                    if (!hasMic) add("1. Mikrofon izni")
+                    if (!hasOverlay) add("2. Üstte Gösterme izni")
+                    if (svc == null) add("3. Erişilebilirlik izni")
+                }.joinToString(", ")
+                openSkydivePanelSmooth()
+                Toast.makeText(
+                    this,
+                    "Sesli Skydive için eksik izinleri aç: $missing.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
+        if (toggleOrb) {
+            val svc = OzayAccessibilityService.instance
+            val hasOverlay = Settings.canDrawOverlays(this)
+            if (svc != null && hasOverlay) {
+                syncOzayFromWebView()
+                svc.toggleOverlay()
+                if (skydivePanel.visibility == View.VISIBLE) {
+                    closeSkydivePanelSmooth()
+                }
+            } else {
+                val missing = buildList {
+                    if (!hasOverlay) add("2. Üstte Gösterme izni")
+                    if (svc == null) add("3. Erişilebilirlik izni")
+                }.joinToString(", ")
+                openSkydivePanelSmooth()
+                Toast.makeText(
+                    this,
+                    "Yüzen balon için eksik izinleri aç: $missing.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun focusWebChatInput() {
+        if (isFinishing || isDestroyed) return
+        webView.requestFocus()
+        webView.evaluateJavascript(FOCUS_CHAT_INPUT_JS) {
+            if (isFinishing || isDestroyed) return@evaluateJavascript
+            webView.requestFocus()
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT)
+        }
     }
 
     private fun startPeriodicKeySync() {
@@ -248,7 +343,16 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
+                webPageLoaded = true
                 syncOzayFromWebView()
+                if (pendingFocusChatInput) {
+                    pendingFocusChatInput = false
+                    syncHandler.postDelayed({
+                        if (!isFinishing && !isDestroyed) {
+                            focusWebChatInput()
+                        }
+                    }, 250L)
+                }
             }
         }
 
@@ -313,6 +417,9 @@ class MainActivity : AppCompatActivity() {
             var keyChanged = false
             synchronized(ozaySyncLock) {
                 val snapshot = OzayContextStore.saveRawJson(this@MainActivity, trimmed)
+                try {
+                    OzayWidgetProvider.requestUpdateAll(this@MainActivity)
+                } catch (_: Exception) {}
                 val cfgObj: JSONObject? = when (val rawCfg = root.opt("cfg")) {
                     is JSONObject -> rawCfg
                     is String -> rawCfg.trim()
@@ -713,6 +820,18 @@ class MainActivity : AppCompatActivity() {
                     "}" +
                 "}catch(_e){}" +
                 "return s;" +
+            "})()"
+
+        private const val FOCUS_CHAT_INPUT_JS =
+            "(function(){" +
+                "try{" +
+                    "var el=document.querySelector('#msg, #chatInput, #chat-input, #prompt, textarea, input[type=\"text\"], input:not([type])');" +
+                    "if(!el)return false;" +
+                    "try{el.scrollIntoView({block:'center'});}catch(_s){if(typeof el.scrollIntoView==='function')el.scrollIntoView();}" +
+                    "if(typeof el.click==='function'){el.click();}" +
+                    "if(typeof el.focus==='function'){el.focus();}" +
+                    "return true;" +
+                "}catch(_e){return false;}" +
             "})()"
     }
 }

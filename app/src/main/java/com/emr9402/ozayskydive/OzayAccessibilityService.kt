@@ -312,6 +312,18 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun triggerVoiceFromWidget() {
+        mainHandler.post {
+            if (overlayView == null && Settings.canDrawOverlays(this)) {
+                showOverlay()
+            }
+            expandPill(true)
+            if (!listeningSession.get()) {
+                startVoiceCommand()
+            }
+        }
+    }
+
     fun showOverlay() {
         if (overlayView != null || !Settings.canDrawOverlays(this)) return
         overlayWantedByUser = true
