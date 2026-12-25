@@ -293,6 +293,11 @@ class MainActivity : AppCompatActivity() {
         fun syncOzayContext(json: String) {
             saveOzayContextJson(json)
         }
+
+        @JavascriptInterface
+        fun webSearch(query: String?): String {
+            return OzayWebSearch.searchJson(query.orEmpty())
+        }
     }
 
     private fun optCleanString(obj: JSONObject, key: String): String =
