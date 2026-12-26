@@ -2037,21 +2037,63 @@ class OzayAccessibilityService : AccessibilityService() {
 
     private fun getWhatsAppRootNode(): AccessibilityNodeInfo? {
         try {
+            val waWindows = windows?.filter { win ->
+                if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) return@filter false
+                val pkg = win.root?.packageName?.toString().orEmpty()
+                pkg in WHATSAPP_PACKAGES
+            }.orEmpty()
+            val focusedWa = waWindows.firstOrNull { it.isFocused || it.isActive }?.root
+            if (focusedWa != null) return focusedWa
+            val topWa = waWindows.maxByOrNull { it.layer }?.root
+            if (topWa != null) return topWa
+        } catch (_: Exception) {}
+        try {
             val directRoot = rootInActiveWindow
             if (directRoot != null && directRoot.packageName?.toString().orEmpty() in WHATSAPP_PACKAGES) {
                 return directRoot
             }
         } catch (_: Exception) {}
-        val activeRoot = getActiveAppRootNode() ?: return null
-        return if (activeRoot.packageName?.toString().orEmpty() in WHATSAPP_PACKAGES) activeRoot else null
+        return null
     }
 
     private data class WhatsAppChatState(
         val sendButton: AccessibilityNodeInfo?,
         val sendBounds: Rect?,
         val entryFound: Boolean,
-        val entryHasText: Boolean
+        val entryHasText: Boolean,
+        val entryBounds: Rect?
     )
+
+    private fun isValidDirectSendNode(
+        node: AccessibilityNodeInfo,
+        screenW: Int,
+        screenH: Int,
+        requiredPackageSet: Set<String>?
+    ): Boolean {
+        if (!node.isVisibleToUser || !node.isEnabled || node.isEditable) return false
+        val nodePkg = node.packageName?.toString().orEmpty()
+        if (requiredPackageSet != null && nodePkg.isNotEmpty() && nodePkg !in requiredPackageSet) {
+            return false
+        }
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        if (r.width() <= 4 || r.height() <= 4) return false
+        val screenArea = (screenW.toLong() * screenH.toLong()).coerceAtLeast(1L)
+        val area = r.width().toLong() * r.height().toLong()
+        if (area.toDouble() / screenArea > 0.85) return false
+        val el = RawScreenElement(
+            bounds = UiBounds(r.left, r.top, r.right, r.bottom),
+            text = node.text?.toString().orEmpty().trim(),
+            contentDescription = node.contentDescription?.toString().orEmpty().trim(),
+            viewId = node.viewIdResourceName.orEmpty().trim(),
+            clickable = node.isClickable,
+            className = node.className?.toString().orEmpty(),
+            editable = node.isEditable,
+            focused = node.isFocused,
+            enabled = node.isEnabled
+        )
+        return !UniversalSendFinder.isRejectedNonSend(el)
+    }
 
     private fun findSendButton(
         rootNode: AccessibilityNodeInfo?,
@@ -2061,6 +2103,29 @@ class OzayAccessibilityService : AccessibilityService() {
         preferredEntryBounds: UiBounds? = null
     ): AccessibilityNodeInfo? {
         if (rootNode == null) return null
+
+        // Priority (a-fast): Direct viewId lookup (works even on deep/large WhatsApp chats)
+        val directSendIds = listOf(
+            "com.whatsapp:id/send",
+            "com.whatsapp.w4b:id/send",
+            "com.whatsapp:id/send_container",
+            "com.whatsapp.w4b:id/send_container"
+        )
+        for (sendId in directSendIds) {
+            val matches = try {
+                rootNode.findAccessibilityNodeInfosByViewId(sendId)
+            } catch (_: Exception) {
+                null
+            }.orEmpty()
+            for (cand in matches) {
+                if (isValidDirectSendNode(cand, screenW, screenH, requiredPackageSet)) {
+                    return cand
+                }
+            }
+        }
+
+        // Priority (a)/(b)/(c): Full descendant walk covering all IDs containing "send",
+        // text/contentDescription containing "gönder"/"send", and right-of-EditText icon match
         val nodes = ArrayList<AccessibilityNodeInfo>(96)
         val elements = ArrayList<RawScreenElement>(96)
         val tmpRect = Rect()
@@ -2114,10 +2179,129 @@ class OzayAccessibilityService : AccessibilityService() {
         return if (bestIdx in nodes.indices) nodes[bestIdx] else null
     }
 
+    private fun findComposerEditRect(
+        rootNode: AccessibilityNodeInfo?,
+        screenW: Int = getPhysicalScreenDimensions().first,
+        screenH: Int = getPhysicalScreenDimensions().second,
+        requiredPackageSet: Set<String>? = null
+    ): Rect? {
+        if (rootNode == null) return null
+
+        val directEntryIds = listOf("com.whatsapp:id/entry", "com.whatsapp.w4b:id/entry")
+        for (entryId in directEntryIds) {
+            val matches = try {
+                rootNode.findAccessibilityNodeInfosByViewId(entryId)
+            } catch (_: Exception) {
+                null
+            }.orEmpty()
+            for (cand in matches) {
+                if (!cand.isVisibleToUser) continue
+                val r = Rect()
+                cand.getBoundsInScreen(r)
+                if (r.width() > 4 && r.height() > 4) return r
+            }
+        }
+
+        var bestRect: Rect? = null
+        var bestScore = Int.MIN_VALUE
+        val tmpRect = Rect()
+        var visited = 0
+
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 40 || visited >= 800) return
+            visited++
+            try {
+                val nodePkg = node.packageName?.toString().orEmpty()
+                if (requiredPackageSet != null && nodePkg.isNotEmpty() && nodePkg !in requiredPackageSet) {
+                    return
+                }
+                if (!node.isVisibleToUser) return
+                val cls = node.className?.toString().orEmpty().lowercase(java.util.Locale.ROOT)
+                val isEdit = node.isEditable || cls.contains("edittext") || cls.contains("autocompletetextview")
+                if (isEdit && node.isEnabled) {
+                    node.getBoundsInScreen(tmpRect)
+                    if (tmpRect.width() >= 60 && tmpRect.height() >= 20) {
+                        var score = 0
+                        if (node.isFocused) score += 50
+                        if (tmpRect.centerY() >= screenH / 3) score += 25
+                        if (tmpRect.width() < (screenW * 96) / 100) score += 15
+                        score += (tmpRect.centerY() * 20) / screenH.coerceAtLeast(1)
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestRect = Rect(tmpRect)
+                        }
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    if (visited >= 800) break
+                    walk(node.getChild(i), depth + 1)
+                }
+            } catch (_: Exception) {}
+        }
+
+        walk(rootNode, 0)
+        return bestRect
+    }
+
+    private fun findSendFallbackPoint(
+        rootNode: AccessibilityNodeInfo?,
+        screenW: Int = getPhysicalScreenDimensions().first,
+        screenH: Int = getPhysicalScreenDimensions().second,
+        requiredPackageSet: Set<String>? = null,
+        knownEntryBounds: Rect? = null
+    ): Pair<Int, Int>? {
+        val editRect = knownEntryBounds?.takeIf { it.width() > 4 && it.height() > 4 }
+            ?: findComposerEditRect(rootNode, screenW, screenH, requiredPackageSet)
+            ?: return null
+        return UniversalSendFinder.computeSendFallbackPoint(
+            editBounds = UiBounds(editRect.left, editRect.top, editRect.right, editRect.bottom),
+            screenWidth = screenW,
+            rightInsetPx = dp(28)
+        )
+    }
+
     private fun inspectWhatsAppChat(root: AccessibilityNodeInfo, screenW: Int, screenH: Int): WhatsAppChatState {
         var entryFound = false
         var entryHasText = false
         var entryBounds: WhatsAppAutoSendHelper.EntryBounds? = null
+
+        fun inspectEntryNode(node: AccessibilityNodeInfo) {
+            entryFound = true
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r.width() > 4 && r.height() > 4) {
+                entryBounds = WhatsAppAutoSendHelper.EntryBounds(r.left, r.top, r.right, r.bottom)
+            }
+            val isShowingHint = try {
+                node.isShowingHintText
+            } catch (_: Exception) {
+                false
+            }
+            val hint = try {
+                node.hintText?.toString()
+            } catch (_: Exception) {
+                null
+            }
+            val text = try {
+                node.text?.toString()
+            } catch (_: Exception) {
+                null
+            }
+            entryHasText = WhatsAppAutoSendHelper.isEntryTextNonEmpty(text, hint, isShowingHint)
+        }
+
+        for (entryId in listOf("com.whatsapp:id/entry", "com.whatsapp.w4b:id/entry")) {
+            val matches = try {
+                root.findAccessibilityNodeInfosByViewId(entryId)
+            } catch (_: Exception) {
+                null
+            }.orEmpty()
+            val visibleEntry = matches.firstOrNull { it.isVisibleToUser } ?: matches.firstOrNull()
+            if (visibleEntry != null) {
+                inspectEntryNode(visibleEntry)
+                break
+            }
+        }
 
         fun walkEntry(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || entryFound || depth > 40) return
@@ -2127,28 +2311,7 @@ class OzayAccessibilityService : AccessibilityService() {
 
                 val viewId = node.viewIdResourceName.orEmpty()
                 if (WhatsAppAutoSendHelper.isEntryViewId(viewId)) {
-                    entryFound = true
-                    val r = Rect()
-                    node.getBoundsInScreen(r)
-                    if (r.width() > 4 && r.height() > 4) {
-                        entryBounds = WhatsAppAutoSendHelper.EntryBounds(r.left, r.top, r.right, r.bottom)
-                    }
-                    val isShowingHint = try {
-                        node.isShowingHintText
-                    } catch (_: Exception) {
-                        false
-                    }
-                    val hint = try {
-                        node.hintText?.toString()
-                    } catch (_: Exception) {
-                        null
-                    }
-                    val text = try {
-                        node.text?.toString()
-                    } catch (_: Exception) {
-                        null
-                    }
-                    entryHasText = WhatsAppAutoSendHelper.isEntryTextNonEmpty(text, hint, isShowingHint)
+                    inspectEntryNode(node)
                     return
                 }
 
@@ -2159,14 +2322,20 @@ class OzayAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {}
         }
 
-        walkEntry(root, 0)
+        if (!entryFound) {
+            walkEntry(root, 0)
+        }
         val uiEntryBounds = entryBounds?.let { UiBounds(it.left, it.top, it.right, it.bottom) }
+        val entryRect = entryBounds?.let { Rect(it.left, it.top, it.right, it.bottom) }
+            ?: findComposerEditRect(root, screenW, screenH, WHATSAPP_PACKAGES)
         val bestNode = findSendButton(
             rootNode = root,
             screenW = screenW,
             screenH = screenH,
             requiredPackageSet = WHATSAPP_PACKAGES,
-            preferredEntryBounds = uiEntryBounds
+            preferredEntryBounds = uiEntryBounds ?: entryRect?.let {
+                UiBounds(it.left, it.top, it.right, it.bottom)
+            }
         )
         val bestRect = bestNode?.let {
             val r = Rect()
@@ -2177,7 +2346,8 @@ class OzayAccessibilityService : AccessibilityService() {
             sendButton = bestNode,
             sendBounds = bestRect,
             entryFound = entryFound,
-            entryHasText = entryHasText
+            entryHasText = entryHasText,
+            entryBounds = entryRect
         )
     }
 
@@ -2287,7 +2457,12 @@ class OzayAccessibilityService : AccessibilityService() {
         val (screenW, screenH) = getPhysicalScreenDimensions()
         // Brief initial pause so Android transitions to the target WhatsApp chat before polling
         sleepInterruptible(200L)
-        val deadline = SystemClock.elapsedRealtime() + WHATSAPP_SEND_WAIT_MS
+        val pollStart = SystemClock.elapsedRealtime()
+        val deadline = pollStart + WHATSAPP_SEND_WAIT_MS
+        var lastEntryWithTextBounds: Rect? = null
+        var lastEntryFound = false
+        var lastEntryHasText = false
+
         while (SystemClock.elapsedRealtime() < deadline && !stopFlag.get()) {
             val root = getWhatsAppRootNode()
             if (root == null) {
@@ -2296,7 +2471,37 @@ class OzayAccessibilityService : AccessibilityService() {
             }
 
             val initial = inspectWhatsAppChat(root, screenW, screenH)
+            if (initial.entryFound) {
+                lastEntryFound = true
+                lastEntryHasText = initial.entryHasText
+                if (initial.entryHasText && initial.entryBounds != null) {
+                    lastEntryWithTextBounds = Rect(initial.entryBounds)
+                }
+            }
             if (initial.sendButton == null) {
+                val waitedMs = SystemClock.elapsedRealtime() - pollStart
+                if (waitedMs >= 1600L && initial.entryFound && initial.entryHasText && initial.entryBounds != null) {
+                    val fallbackPt = findSendFallbackPoint(
+                        rootNode = root,
+                        screenW = screenW,
+                        screenH = screenH,
+                        requiredPackageSet = WHATSAPP_PACKAGES,
+                        knownEntryBounds = initial.entryBounds
+                    )
+                    if (fallbackPt != null) {
+                        val tapped = dispatchTapAndWait(fallbackPt.first, fallbackPt.second)
+                        sleepInterruptible(WHATSAPP_SEND_VERIFY_MS)
+                        val finalRoot = getWhatsAppRootNode()
+                        val finalState = finalRoot?.let { inspectWhatsAppChat(it, screenW, screenH) }
+                        val cleared = finalState != null &&
+                            ((finalState.entryFound && !finalState.entryHasText) || finalState.sendButton == null)
+                        return if (cleared || (tapped && (finalState == null || !finalState.entryFound))) {
+                            "Mesaj gönderildi"
+                        } else {
+                            "${candidate.displayName} sohbeti açıldı; lütfen WhatsApp'ı kontrol et."
+                        }
+                    }
+                }
                 sleepInterruptible(WHATSAPP_SEND_POLL_MS)
                 continue
             }
@@ -2341,7 +2546,8 @@ class OzayAccessibilityService : AccessibilityService() {
                 WhatsAppAutoSendHelper.SendFollowUp.DONE_UNCONFIRMED ->
                     "${candidate.displayName} sohbeti açıldı; mesaj gönderilemedi, lütfen kontrol et."
                 WhatsAppAutoSendHelper.SendFollowUp.FALLBACK_GESTURE_TAP -> {
-                    // Step 2 (at most ONCE): dispatchGesture at live exact center of Send button
+                    // Step 2 (at most ONCE): dispatchGesture at live exact center of Send button,
+                    // or right of composer EditText (screenWidth - dp(28), editRect.centerY())
                     val freshNode = afterClick?.sendButton ?: sendBtn
                     val rect = Rect()
                     try { freshNode.refresh() } catch (_: Exception) {}
@@ -2352,10 +2558,21 @@ class OzayAccessibilityService : AccessibilityService() {
                             settled.sendBounds?.let { rect.set(it) }
                         }
                     }
-                    if (rect.width() <= 4 || rect.height() <= 4) {
+                    val tapPoint = if (rect.width() > 4 && rect.height() > 4) {
+                        rect.centerX() to rect.centerY()
+                    } else {
+                        findSendFallbackPoint(
+                            rootNode = afterClickRoot ?: settledRoot,
+                            screenW = screenW,
+                            screenH = screenH,
+                            requiredPackageSet = WHATSAPP_PACKAGES,
+                            knownEntryBounds = afterClick?.entryBounds ?: settled.entryBounds ?: lastEntryWithTextBounds
+                        )
+                    }
+                    if (tapPoint == null) {
                         "${candidate.displayName} sohbeti açıldı; gönder butonu konumu okunamadı."
                     } else {
-                        val tapped = dispatchTapAndWait(rect.centerX(), rect.centerY())
+                        val tapped = dispatchTapAndWait(tapPoint.first, tapPoint.second)
                         sleepInterruptible(WHATSAPP_SEND_VERIFY_MS)
                         val finalRoot = getWhatsAppRootNode()
                         val finalState = finalRoot?.let { inspectWhatsAppChat(it, screenW, screenH) }
@@ -2367,6 +2584,25 @@ class OzayAccessibilityService : AccessibilityService() {
                             "${candidate.displayName} sohbeti açıldı; lütfen WhatsApp'ı kontrol et."
                         }
                     }
+                }
+            }
+        }
+        // Final coordinate fallback if WhatsApp never exposed the Send node before timeout
+        val finalEditBounds = lastEntryWithTextBounds
+            ?: getWhatsAppRootNode()?.let { findComposerEditRect(it, screenW, screenH, WHATSAPP_PACKAGES) }
+        if (lastEntryFound && lastEntryHasText && finalEditBounds != null && !stopFlag.get()) {
+            val fallbackPt = UniversalSendFinder.computeSendFallbackPoint(
+                editBounds = UiBounds(finalEditBounds.left, finalEditBounds.top, finalEditBounds.right, finalEditBounds.bottom),
+                screenWidth = screenW,
+                rightInsetPx = dp(28)
+            )
+            if (fallbackPt != null) {
+                val tapped = dispatchTapAndWait(fallbackPt.first, fallbackPt.second)
+                sleepInterruptible(WHATSAPP_SEND_VERIFY_MS)
+                val finalState = getWhatsAppRootNode()?.let { inspectWhatsAppChat(it, screenW, screenH) }
+                val cleared = finalState != null && (finalState.entryFound && !finalState.entryHasText)
+                if (cleared || (tapped && finalState == null)) {
+                    return "Mesaj gönderildi"
                 }
             }
         }
@@ -3137,15 +3373,25 @@ class OzayAccessibilityService : AccessibilityService() {
             LocalCommand.PressSend -> {
                 hideScreenGuideOverlay(clearNumbers = true)
                 val (screenW, screenH) = getPhysicalScreenDimensions()
-                val sendNode = findSendButton(getActiveAppRootNode(), screenW, screenH)
-                if (sendNode == null) {
-                    setStatus("⚠ Ekranda Gönder butonu bulunamadı.", "#F59E0B")
-                } else {
+                val activeRoot = getActiveAppRootNode()
+                val sendNode = findSendButton(activeRoot, screenW, screenH)
+                if (sendNode != null) {
                     val clicked = clickNodeOrGesture(sendNode, screenW, screenH)
                     setStatus(
                         if (clicked) "✓ Gönder butonuna basıldı" else "⚠ Gönder butonuna basılamadı.",
                         if (clicked) "#34D399" else "#F59E0B"
                     )
+                } else {
+                    val fallbackPt = findSendFallbackPoint(activeRoot, screenW, screenH)
+                    if (fallbackPt != null) {
+                        val tapped = dispatchTapAndWait(fallbackPt.first, fallbackPt.second)
+                        setStatus(
+                            if (tapped) "✓ Gönder butonuna basıldı" else "⚠ Gönder butonuna basılamadı.",
+                            if (tapped) "#34D399" else "#F59E0B"
+                        )
+                    } else {
+                        setStatus("⚠ Ekranda Gönder butonu bulunamadı.", "#F59E0B")
+                    }
                 }
                 true
             }
@@ -3167,23 +3413,26 @@ class OzayAccessibilityService : AccessibilityService() {
     }
 
     private fun getActiveAppRootNode(): AccessibilityNodeInfo? {
-        val activeRoot = rootInActiveWindow
-        val activePkg = activeRoot?.packageName?.toString().orEmpty()
-        if (activeRoot != null && activePkg.isNotEmpty() && activePkg != packageName) {
-            return activeRoot
-        }
         try {
             val appWindows = windows?.filter {
                 it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
                     it.root != null &&
                     it.root?.packageName?.toString() != packageName
             }.orEmpty()
+            val focusedWa = appWindows.firstOrNull {
+                (it.isFocused || it.isActive) && it.root?.packageName?.toString().orEmpty() in WHATSAPP_PACKAGES
+            }
+            if (focusedWa?.root != null) return focusedWa.root
             val focused = appWindows.firstOrNull { it.isFocused || it.isActive }
             if (focused?.root != null) return focused.root
             val top = appWindows.maxByOrNull { it.layer }
             if (top?.root != null) return top.root
         } catch (_: Exception) {}
-        return activeRoot
+        return try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun setOverlayVisibilitySync(visible: Boolean) {

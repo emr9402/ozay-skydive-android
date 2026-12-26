@@ -195,7 +195,15 @@ class MainActivity : AppCompatActivity() {
         applyModernTheme()
         setupWebView()
         setupSkydivePanel()
+        val intentWillRequestContacts = intent?.getBooleanExtra(EXTRA_REQUEST_CONTACTS_PERMISSION, false) == true
         handleWidgetIntent(intent)
+        if (!intentWillRequestContacts && !ContactLookupHelper.hasContactsPermission(this)) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.READ_CONTACTS),
+                REQ_CONTACTS_PERMISSION
+            )
+        }
 
         UpdateChecker.checkForUpdates(this, silent = true) { label, hasUpdate ->
             applyUpdateBadge(label, hasUpdate)
@@ -441,6 +449,11 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun searchContacts(query: String?): String {
             return ContactLookupHelper.searchContactsJson(this@MainActivity, query.orEmpty())
+        }
+
+        @JavascriptInterface
+        fun hasContactsPermission(): Boolean {
+            return ContactLookupHelper.hasContactsPermission(this@MainActivity)
         }
     }
 

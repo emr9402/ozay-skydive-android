@@ -105,9 +105,12 @@ class ContactLookupHelperTest {
 
         assertTrue(manifest.contains("android.permission.READ_CONTACTS"))
         assertTrue(main.contains("fun searchContacts(query: String?): String"))
+        assertTrue(main.contains("fun hasContactsPermission(): Boolean"))
         assertTrue(main.contains("ContactLookupHelper.searchContactsJson(this@MainActivity, query.orEmpty())"))
         assertTrue(main.contains("EXTRA_REQUEST_CONTACTS_PERMISSION"))
         assertTrue(main.contains("Manifest.permission.READ_CONTACTS"))
+        val onCreateBlock = main.substring(main.indexOf("override fun onCreate("), main.indexOf("override fun onNewIntent("))
+        assertTrue("MainActivity.onCreate must request READ_CONTACTS when missing", onCreateBlock.contains("Manifest.permission.READ_CONTACTS"))
 
         assertTrue(svc.contains("ContactLookupHelper.loadAllContacts(this)"))
         assertTrue(svc.contains("ContactLookupHelper.searchContacts("))
