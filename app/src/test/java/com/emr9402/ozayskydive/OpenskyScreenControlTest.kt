@@ -373,4 +373,41 @@ class OpenskyScreenControlTest {
         assertEquals("Emoji ekle", numbered[1].label)
         assertEquals("Gönder", numbered[2].label)
     }
+
+    @Test
+    fun accessibilityConfigAndSendFallbacksMatchWhatsAppRequirements() {
+        val root = repoRoot()
+        val xml = File(root, "app/src/main/res/xml/ozay_accessibility_config.xml").readText()
+        assertTrue(
+            "Missing required accessibilityFlags in ozay_accessibility_config.xml",
+            xml.contains("flagDefault|flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews")
+        )
+
+        assertTrue(UniversalSendFinder.SEND_RESOURCE_IDS.contains("send_container"))
+        assertTrue(UniversalSendFinder.isSendResourceId("com.whatsapp:id/send_container"))
+        assertTrue(UniversalSendFinder.isSendTextOrDesc("Gönder düğmesi"))
+        assertTrue(UniversalSendFinder.isSendTextOrDesc("Tap to send"))
+        assertFalse(UniversalSendFinder.isSendTextOrDesc("Tekrar gönder"))
+        assertFalse(UniversalSendFinder.isSendTextOrDesc("Sesli mesaj gönder"))
+
+        val pt = UniversalSendFinder.computeSendFallbackPoint(
+            editBounds = UiBounds(120, 2100, 900, 2220),
+            screenWidth = 1080,
+            rightInsetPx = 84
+        )
+        assertEquals(996 to 2160, pt)
+
+        val svc = File(root, "app/src/main/java/com/emr9402/ozayskydive/OzayAccessibilityService.kt").readText()
+        assertTrue(svc.contains("findAccessibilityNodeInfosByViewId"))
+        assertTrue(svc.contains("\"com.whatsapp:id/send\""))
+        assertTrue(svc.contains("\"com.whatsapp.w4b:id/send\""))
+        assertTrue(svc.contains("\"com.whatsapp:id/send_container\""))
+        assertTrue(svc.contains("\"com.whatsapp:id/entry\""))
+        assertTrue(svc.contains("dp(28)"))
+
+        val waRootBlock = svc.substring(svc.indexOf("private fun getWhatsAppRootNode("), svc.indexOf("private data class WhatsAppChatState("))
+        assertTrue("getWhatsAppRootNode must scan windows first", waRootBlock.indexOf("windows") in 1 until waRootBlock.indexOf("rootInActiveWindow"))
+        val activeRootBlock = svc.substring(svc.indexOf("private fun getActiveAppRootNode("), svc.indexOf("private fun setOverlayVisibilitySync("))
+        assertTrue("getActiveAppRootNode must scan windows first", activeRootBlock.indexOf("windows") in 1 until activeRootBlock.indexOf("rootInActiveWindow"))
+    }
 }

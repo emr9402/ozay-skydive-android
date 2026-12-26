@@ -372,6 +372,7 @@ object UniversalSendFinder {
 
     val SEND_RESOURCE_IDS: List<String> = listOf(
         "send",
+        "send_container",
         "send_button",
         "send_message_button",
         "send_message_button_icon",
@@ -435,7 +436,23 @@ object UniversalSendFinder {
 
     fun isSendTextOrDesc(raw: String): Boolean {
         val folded = TurkishText.foldTrWords(raw)
-        return folded in SEND_TEXT_MATCHES
+        if (folded.isEmpty()) return false
+        if (folded in SEND_TEXT_MATCHES) return true
+        if (NON_SEND_TEXT_HINTS.any { folded.contains(it) }) return false
+        val tokens = folded.split(" ").filter { it.isNotEmpty() }
+        return tokens.contains("gonder") || tokens.contains("send")
+    }
+
+    fun computeSendFallbackPoint(
+        editBounds: UiBounds,
+        screenWidth: Int,
+        rightInsetPx: Int
+    ): Pair<Int, Int>? {
+        if (screenWidth <= 40 || editBounds.width <= 4 || editBounds.height <= 4) return null
+        val inset = rightInsetPx.coerceIn(8, (screenWidth / 4).coerceAtLeast(8))
+        val tapX = (screenWidth - inset).coerceIn(1, screenWidth - 1)
+        val tapY = editBounds.centerY.coerceAtLeast(1)
+        return tapX to tapY
     }
 
     fun isIconButtonClass(className: String): Boolean {
