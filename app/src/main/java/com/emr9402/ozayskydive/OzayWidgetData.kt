@@ -47,11 +47,24 @@ data class MusicWidgetModel(
 
 enum class PomodoroPhase { FOCUS, BREAK }
 
+enum class PomodoroFinishEvent { NONE, FOCUS_TO_BREAK, BREAK_COMPLETED }
+
 data class PomodoroState(
     val phase: PomodoroPhase = PomodoroPhase.FOCUS,
     val running: Boolean = false,
+    val paused: Boolean = false,
     val endAtMs: Long = 0L,
-    val remainingMs: Long = 25L * 60L * 1000L
+    val remainingMs: Long = 25L * 60L * 1000L,
+    val focusMin: Int = 25,
+    val breakMin: Int = 5,
+    val updatedAtMs: Long = 0L
+) {
+    val isSessionActive: Boolean get() = running || paused
+}
+
+data class PomodoroResolution(
+    val state: PomodoroState,
+    val event: PomodoroFinishEvent = PomodoroFinishEvent.NONE
 )
 
 /**
@@ -639,55 +652,148 @@ object OzayWidgetDataParser {
 object PomodoroLogic {
     const val FOCUS_DURATION_MS = 25L * 60L * 1000L
     const val BREAK_DURATION_MS = 5L * 60L * 1000L
+    const val DEFAULT_FOCUS_MIN = 25
+    const val DEFAULT_BREAK_MIN = 5
 
-    fun resolveCurrent(state: PomodoroState, nowMs: Long): PomodoroState {
-        if (!state.running) return state
-        if (nowMs >= state.endAtMs) {
-            val nextPhase = oppositePhase(state.phase)
-            return PomodoroState(
-                phase = nextPhase,
-                running = false,
-                endAtMs = 0L,
-                remainingMs = fullDuration(nextPhase)
-            )
-        }
-        val remaining = (state.endAtMs - nowMs).coerceAtLeast(0L)
-        return if (remaining == state.remainingMs) state else state.copy(remainingMs = remaining)
-    }
+    val FOCUS_OPTIONS_MIN: List<Int> = listOf(5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 75, 90)
+    val BREAK_OPTIONS_MIN: List<Int> = listOf(5, 10, 15, 20, 25, 30, 45, 60)
 
-    fun toggleStartPause(state: PomodoroState, nowMs: Long): PomodoroState {
-        val current = resolveCurrent(state, nowMs)
-        return if (current.running) {
-            current.copy(
-                running = false,
+    fun focusDurationMs(state: PomodoroState): Long = state.focusMin.coerceIn(1, 180) * 60_000L
+
+    fun breakDurationMs(state: PomodoroState): Long = state.breakMin.coerceIn(1, 60) * 60_000L
+
+    fun phaseDurationMs(state: PomodoroState, phase: PomodoroPhase = state.phase): Long =
+        if (phase == PomodoroPhase.FOCUS) focusDurationMs(state) else breakDurationMs(state)
+
+    fun selectFocusMinutes(state: PomodoroState, minutes: Int, nowMs: Long = 0L): PomodoroState {
+        val clamped = minutes.coerceIn(1, 180)
+        return if (!state.isSessionActive) {
+            state.copy(
+                focusMin = clamped,
+                phase = PomodoroPhase.FOCUS,
+                remainingMs = clamped * 60_000L,
                 endAtMs = 0L,
-                remainingMs = current.remainingMs.coerceAtLeast(0L)
+                updatedAtMs = nowMs
             )
         } else {
-            val dur = if (current.remainingMs > 0L) current.remainingMs else fullDuration(current.phase)
-            current.copy(
-                running = true,
-                endAtMs = nowMs + dur,
-                remainingMs = dur
-            )
+            state.copy(focusMin = clamped, updatedAtMs = nowMs)
         }
     }
 
-    fun reset(state: PomodoroState): PomodoroState =
-        PomodoroState(
-            phase = state.phase,
+    fun selectBreakMinutes(state: PomodoroState, minutes: Int, nowMs: Long = 0L): PomodoroState {
+        val clamped = minutes.coerceIn(1, 60)
+        return state.copy(breakMin = clamped, updatedAtMs = nowMs)
+    }
+
+    fun startFocus(state: PomodoroState, nowMs: Long): PomodoroState {
+        val dur = focusDurationMs(state)
+        return state.copy(
+            phase = PomodoroPhase.FOCUS,
+            running = true,
+            paused = false,
+            endAtMs = nowMs + dur,
+            remainingMs = dur,
+            updatedAtMs = nowMs
+        )
+    }
+
+    fun resolveWithEvent(state: PomodoroState, nowMs: Long): PomodoroResolution {
+        if (!state.running) return PomodoroResolution(state, PomodoroFinishEvent.NONE)
+        if (nowMs >= state.endAtMs) {
+            if (state.phase == PomodoroPhase.FOCUS) {
+                val breakDur = breakDurationMs(state)
+                val breakEnd = state.endAtMs + breakDur
+                return if (nowMs < breakEnd) {
+                    PomodoroResolution(
+                        state.copy(
+                            phase = PomodoroPhase.BREAK,
+                            running = true,
+                            paused = false,
+                            endAtMs = breakEnd,
+                            remainingMs = (breakEnd - nowMs).coerceAtLeast(1000L),
+                            updatedAtMs = nowMs
+                        ),
+                        PomodoroFinishEvent.FOCUS_TO_BREAK
+                    )
+                } else {
+                    PomodoroResolution(
+                        state.copy(
+                            phase = PomodoroPhase.FOCUS,
+                            running = false,
+                            paused = false,
+                            endAtMs = 0L,
+                            remainingMs = focusDurationMs(state),
+                            updatedAtMs = nowMs
+                        ),
+                        PomodoroFinishEvent.BREAK_COMPLETED
+                    )
+                }
+            }
+            return PomodoroResolution(
+                state.copy(
+                    phase = PomodoroPhase.FOCUS,
+                    running = false,
+                    paused = false,
+                    endAtMs = 0L,
+                    remainingMs = focusDurationMs(state),
+                    updatedAtMs = nowMs
+                ),
+                PomodoroFinishEvent.BREAK_COMPLETED
+            )
+        }
+        val rem = (state.endAtMs - nowMs).coerceAtLeast(0L)
+        return PomodoroResolution(
+            if (rem == state.remainingMs) state else state.copy(remainingMs = rem),
+            PomodoroFinishEvent.NONE
+        )
+    }
+
+    fun resolveCurrent(state: PomodoroState, nowMs: Long): PomodoroState =
+        resolveWithEvent(state, nowMs).state
+
+    fun toggleStartPause(state: PomodoroState, nowMs: Long): PomodoroState {
+        val cur = resolveCurrent(state, nowMs)
+        return when {
+            cur.running -> cur.copy(
+                running = false,
+                paused = true,
+                endAtMs = 0L,
+                remainingMs = cur.remainingMs.coerceAtLeast(1000L),
+                updatedAtMs = nowMs
+            )
+            cur.paused -> {
+                val dur = cur.remainingMs.coerceAtLeast(1000L)
+                cur.copy(
+                    running = true,
+                    paused = false,
+                    endAtMs = nowMs + dur,
+                    remainingMs = dur,
+                    updatedAtMs = nowMs
+                )
+            }
+            else -> startFocus(cur, nowMs)
+        }
+    }
+
+    fun reset(state: PomodoroState, nowMs: Long = 0L): PomodoroState =
+        state.copy(
+            phase = PomodoroPhase.FOCUS,
             running = false,
+            paused = false,
             endAtMs = 0L,
-            remainingMs = fullDuration(state.phase)
+            remainingMs = focusDurationMs(state),
+            updatedAtMs = nowMs
         )
 
-    fun switchPhase(state: PomodoroState): PomodoroState {
+    fun switchPhase(state: PomodoroState, nowMs: Long = 0L): PomodoroState {
         val nextPhase = oppositePhase(state.phase)
-        return PomodoroState(
+        return state.copy(
             phase = nextPhase,
             running = false,
+            paused = false,
             endAtMs = 0L,
-            remainingMs = fullDuration(nextPhase)
+            remainingMs = phaseDurationMs(state, nextPhase),
+            updatedAtMs = nowMs
         )
     }
 
@@ -701,17 +807,256 @@ object PomodoroLogic {
 
     private fun oppositePhase(phase: PomodoroPhase): PomodoroPhase =
         if (phase == PomodoroPhase.FOCUS) PomodoroPhase.BREAK else PomodoroPhase.FOCUS
+}
 
-    private fun fullDuration(phase: PomodoroPhase): Long =
-        if (phase == PomodoroPhase.FOCUS) FOCUS_DURATION_MS else BREAK_DURATION_MS
+/**
+ * Pure-JVM Pomodoro sync payload converter supporting both Özay Web
+ * `localStorage['timer']` payloads and explicit structured payloads.
+ */
+object PomodoroSyncParser {
+    private val MINUTES_REGEX = Regex("(\\d+)\\s*dk", RegexOption.IGNORE_CASE)
+
+    fun parseTimerSyncPayload(
+        rawJson: String?,
+        current: PomodoroState,
+        nowMs: Long
+    ): PomodoroState? {
+        val root = parseJsonObjectOrNull(rawJson) ?: return null
+        val hasTimerKey = root.has("timer")
+        val hasTopLevelTimer = root.has("running") && (
+            root.has("phase") ||
+                root.has("endTime") ||
+                root.has("endAtMs") ||
+                root.has("remainingMs")
+            )
+        if (!hasTimerKey && !hasTopLevelTimer) return null
+
+        val timerObj = if (hasTimerKey) {
+            val rawTimer = root.opt("timer")
+            when {
+                rawTimer == null || rawTimer === JSONObject.NULL ->
+                    return PomodoroLogic.reset(current, nowMs)
+                rawTimer is JSONObject -> rawTimer
+                rawTimer is String -> {
+                    val trimmed = rawTimer.trim()
+                    if (trimmed.isEmpty() || trimmed.equals("null", ignoreCase = true)) {
+                        return PomodoroLogic.reset(current, nowMs)
+                    }
+                    parseJsonObjectOrNull(trimmed) ?: return null
+                }
+                else -> return null
+            }
+        } else {
+            root
+        }
+
+        val label = timerObj.optStringClean("label")
+        val explicitPhase = timerObj.optStringClean("phase").lowercase(Locale.ROOT)
+        val phase = when (explicitPhase) {
+            "break", "mola" -> PomodoroPhase.BREAK
+            "focus", "odak", "ders" -> PomodoroPhase.FOCUS
+            else -> if (
+                label.contains("mola", ignoreCase = true) ||
+                label.contains("break", ignoreCase = true)
+            ) {
+                PomodoroPhase.BREAK
+            } else {
+                PomodoroPhase.FOCUS
+            }
+        }
+
+        val totalMs = timerObj.optLongOrNull("total") ?: 0L
+        val nextObj = if (timerObj.has("next") && !timerObj.isNull("next")) {
+            when (val rawNext = timerObj.opt("next")) {
+                is JSONObject -> rawNext
+                is String -> parseJsonObjectOrNull(rawNext)
+                else -> null
+            }
+        } else {
+            null
+        }
+
+        val explicitFocusMin = timerObj.optIntOrNull("focusMin")?.takeIf { it > 0 }
+        val focusMin = (
+            explicitFocusMin
+                ?: if (phase == PomodoroPhase.FOCUS) {
+                    msToMinutesRounded(totalMs) ?: parseMinutesFromLabel(label)
+                } else {
+                    null
+                }
+                ?: current.focusMin
+            ).coerceIn(1, 180)
+
+        val explicitBreakMin = timerObj.optIntOrNull("breakMin")?.takeIf { it > 0 }
+        val nextMs = nextObj?.optLongOrNull("ms") ?: 0L
+        val nextLabel = nextObj?.optStringClean("label").orEmpty()
+        val breakMin = (
+            explicitBreakMin
+                ?: if (phase == PomodoroPhase.BREAK) {
+                    msToMinutesRounded(totalMs) ?: parseMinutesFromLabel(label)
+                } else {
+                    msToMinutesRounded(nextMs) ?: parseMinutesFromLabel(nextLabel)
+                }
+                ?: current.breakMin
+            ).coerceIn(1, 60)
+
+        val phaseDur = if (phase == PomodoroPhase.FOCUS) focusMin * 60_000L else breakMin * 60_000L
+        val rawEnd = timerObj.optLongOrNull("endTime")
+            ?: timerObj.optLongOrNull("endAtMs")
+            ?: timerObj.optLongOrNull("end")
+            ?: 0L
+
+        var paused = timerObj.optBooleanOrNull("paused") ?: false
+        val running = timerObj.optBooleanOrNull("running") ?: (!paused && rawEnd > nowMs)
+        if (running) {
+            paused = false
+        }
+
+        val explicitRemainingMs = timerObj.optLongOrNull("remainingMs")
+        val explicitRemMs = timerObj.optLongOrNull("rem")
+        val hasExplicitRemainingOrRem = explicitRemainingMs != null || explicitRemMs != null
+        var remainingMs = when {
+            explicitRemainingMs != null -> explicitRemainingMs.coerceAtLeast(0L)
+            paused -> (explicitRemMs ?: if (rawEnd > nowMs) rawEnd - nowMs else phaseDur).coerceAtLeast(0L)
+            else -> (rawEnd - nowMs).coerceAtLeast(0L)
+        }
+
+        if (!running && !paused) {
+            if (hasExplicitRemainingOrRem) {
+                if (remainingMs <= 0L) {
+                    return PomodoroLogic.reset(
+                        current.copy(focusMin = focusMin, breakMin = breakMin),
+                        nowMs
+                    )
+                } else if (remainingMs < phaseDur) {
+                    paused = true
+                }
+            } else if (rawEnd in 1..nowMs) {
+                return PomodoroLogic.reset(
+                    current.copy(focusMin = focusMin, breakMin = breakMin),
+                    nowMs
+                )
+            } else if (rawEnd <= 0L) {
+                remainingMs = phaseDur
+            }
+        }
+
+        val endAtMs = if (running) {
+            if (rawEnd > nowMs) rawEnd else nowMs + remainingMs.coerceAtLeast(1000L)
+        } else {
+            0L
+        }
+
+        val parsed = PomodoroState(
+            phase = phase,
+            running = running,
+            paused = paused,
+            endAtMs = endAtMs,
+            remainingMs = remainingMs,
+            focusMin = focusMin,
+            breakMin = breakMin,
+            updatedAtMs = nowMs
+        )
+        return PomodoroLogic.resolveCurrent(parsed, nowMs)
+    }
+
+    fun toWebTimerJson(state: PomodoroState, nowMs: Long): String? {
+        if (!state.isSessionActive) return null
+        val cur = PomodoroLogic.resolveCurrent(state, nowMs)
+        if (!cur.isSessionActive) return null
+
+        val focusMin = cur.focusMin.coerceIn(1, 180)
+        val breakMin = cur.breakMin.coerceIn(1, 60)
+        val total = PomodoroLogic.phaseDurationMs(cur)
+        val rem = if (cur.running) {
+            (cur.endAtMs - nowMs).coerceAtLeast(1000L)
+        } else {
+            cur.remainingMs.coerceAtLeast(1000L)
+        }
+        val end = if (cur.running) cur.endAtMs else nowMs + rem
+        val label = if (cur.phase == PomodoroPhase.FOCUS) {
+            "Ders ($focusMin dk)"
+        } else {
+            "Mola ($breakMin dk)"
+        }
+        val next: Any = if (cur.phase == PomodoroPhase.FOCUS) {
+            JSONObject()
+                .put("ms", PomodoroLogic.breakDurationMs(cur))
+                .put("label", "Mola ($breakMin dk)")
+        } else {
+            JSONObject.NULL
+        }
+        return JSONObject()
+            .put("total", total)
+            .put("rem", rem)
+            .put("end", end)
+            .put("label", label)
+            .put("next", next)
+            .put("paused", !cur.running)
+            .toString()
+    }
+
+    private fun parseMinutesFromLabel(label: String): Int? =
+        MINUTES_REGEX.find(label)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+
+    private fun msToMinutesRounded(ms: Long): Int? {
+        if (ms <= 0L) return null
+        return ((ms + 30_000L) / 60_000L).toInt().coerceAtLeast(1)
+    }
+
+    private fun parseJsonObjectOrNull(rawJson: String?): JSONObject? {
+        val trimmed = rawJson?.trim().orEmpty()
+        if (trimmed.isEmpty() || !trimmed.startsWith('{')) return null
+        return try {
+            JSONObject(trimmed)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun JSONObject.optLongOrNull(key: String): Long? {
+        if (!has(key) || isNull(key)) return null
+        val raw = opt(key) ?: return null
+        return when (raw) {
+            is Number -> raw.toLong()
+            is String -> raw.trim().toDoubleOrNull()?.toLong()
+            else -> null
+        }
+    }
+
+    private fun JSONObject.optIntOrNull(key: String): Int? = optLongOrNull(key)?.toInt()
+
+    private fun JSONObject.optStringClean(key: String): String {
+        if (!has(key) || isNull(key)) return ""
+        val raw = opt(key) ?: return ""
+        return if (raw is JSONObject || raw is JSONArray) "" else raw.toString().trim()
+    }
+
+    private fun JSONObject.optBooleanOrNull(key: String): Boolean? {
+        if (!has(key) || isNull(key)) return null
+        return when (val raw = opt(key)) {
+            is Boolean -> raw
+            is String -> when (raw.trim().lowercase(Locale.ROOT)) {
+                "true" -> true
+                "false" -> false
+                else -> null
+            }
+            else -> null
+        }
+    }
 }
 
 object PomodoroStore {
     private const val PREF = "ozay_skydive_prefs"
     private const val KEY_PHASE = "pomo_phase"
     private const val KEY_RUNNING = "pomo_running"
+    private const val KEY_PAUSED = "pomo_paused"
     private const val KEY_END_AT_MS = "pomo_end_at_ms"
     private const val KEY_REMAINING_MS = "pomo_remaining_ms"
+    private const val KEY_FOCUS_MIN = "pomo_focus_min"
+    private const val KEY_BREAK_MIN = "pomo_break_min"
+    private const val KEY_UPDATED_AT_MS = "pomo_updated_at_ms"
+    private const val KEY_DIRTY_FOR_WEB = "pomo_dirty_for_web"
 
     private fun prefs(ctx: Context) =
         (ctx.applicationContext ?: ctx).getSharedPreferences(PREF, Context.MODE_PRIVATE)
@@ -724,26 +1069,41 @@ object PomodoroStore {
         } else {
             PomodoroPhase.FOCUS
         }
-        val defaultMs = if (phase == PomodoroPhase.FOCUS) {
-            PomodoroLogic.FOCUS_DURATION_MS
-        } else {
-            PomodoroLogic.BREAK_DURATION_MS
-        }
+        val focusMin = sp.getInt(KEY_FOCUS_MIN, PomodoroLogic.DEFAULT_FOCUS_MIN).coerceIn(1, 180)
+        val breakMin = sp.getInt(KEY_BREAK_MIN, PomodoroLogic.DEFAULT_BREAK_MIN).coerceIn(1, 60)
+        val defaultMs = (if (phase == PomodoroPhase.FOCUS) focusMin else breakMin) * 60_000L
         return PomodoroState(
             phase = phase,
             running = sp.getBoolean(KEY_RUNNING, false),
+            paused = sp.getBoolean(KEY_PAUSED, false),
             endAtMs = sp.getLong(KEY_END_AT_MS, 0L),
-            remainingMs = sp.getLong(KEY_REMAINING_MS, defaultMs)
+            remainingMs = sp.getLong(KEY_REMAINING_MS, defaultMs),
+            focusMin = focusMin,
+            breakMin = breakMin,
+            updatedAtMs = sp.getLong(KEY_UPDATED_AT_MS, 0L)
         )
     }
 
-    fun save(ctx: Context, state: PomodoroState) {
-        prefs(ctx).edit()
+    fun save(ctx: Context, state: PomodoroState, markDirtyForWeb: Boolean = false) {
+        val editor = prefs(ctx).edit()
             .putString(KEY_PHASE, state.phase.name)
             .putBoolean(KEY_RUNNING, state.running)
+            .putBoolean(KEY_PAUSED, state.paused)
             .putLong(KEY_END_AT_MS, state.endAtMs)
             .putLong(KEY_REMAINING_MS, state.remainingMs)
-            .apply()
+            .putInt(KEY_FOCUS_MIN, state.focusMin.coerceIn(1, 180))
+            .putInt(KEY_BREAK_MIN, state.breakMin.coerceIn(1, 60))
+            .putLong(KEY_UPDATED_AT_MS, state.updatedAtMs)
+        if (markDirtyForWeb) {
+            editor.putBoolean(KEY_DIRTY_FOR_WEB, true)
+        }
+        editor.apply()
+    }
+
+    fun isDirtyForWeb(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_DIRTY_FOR_WEB, false)
+
+    fun clearDirtyForWeb(ctx: Context) {
+        prefs(ctx).edit().putBoolean(KEY_DIRTY_FOR_WEB, false).apply()
     }
 }
 

@@ -4,6 +4,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -304,12 +305,18 @@ class OzayWidgetsSuiteTest {
         val start = PomodoroState()
         assertEquals(PomodoroPhase.FOCUS, start.phase)
         assertFalse(start.running)
+        assertFalse(start.paused)
+        assertFalse(start.isSessionActive)
+        assertEquals(25, start.focusMin)
+        assertEquals(5, start.breakMin)
         assertEquals(PomodoroLogic.FOCUS_DURATION_MS, start.remainingMs)
         assertEquals("25:00", PomodoroLogic.formatClock(start.remainingMs))
 
         // Start at t=1000
-        val started = PomodoroLogic.toggleStartPause(start, 1_000L)
+        val started = PomodoroLogic.startFocus(start, 1_000L)
         assertTrue(started.running)
+        assertFalse(started.paused)
+        assertTrue(started.isSessionActive)
         assertEquals(1_000L + PomodoroLogic.FOCUS_DURATION_MS, started.endAtMs)
 
         // Tick after 10 seconds
@@ -321,33 +328,58 @@ class OzayWidgetsSuiteTest {
         // Pause at t=11000
         val paused = PomodoroLogic.toggleStartPause(ticked, 11_000L)
         assertFalse(paused.running)
+        assertTrue(paused.paused)
+        assertTrue(paused.isSessionActive)
         assertEquals(0L, paused.endAtMs)
         assertEquals(PomodoroLogic.FOCUS_DURATION_MS - 10_000L, paused.remainingMs)
 
         // Resume at t=50000
         val resumed = PomodoroLogic.toggleStartPause(paused, 50_000L)
         assertTrue(resumed.running)
+        assertFalse(resumed.paused)
+        assertTrue(resumed.isSessionActive)
         assertEquals(50_000L + paused.remainingMs, resumed.endAtMs)
 
-        // Finish transitions to BREAK 05:00 paused
-        val finished = PomodoroLogic.resolveCurrent(resumed, resumed.endAtMs)
-        assertEquals(PomodoroPhase.BREAK, finished.phase)
-        assertFalse(finished.running)
-        assertEquals(0L, finished.endAtMs)
-        assertEquals(PomodoroLogic.BREAK_DURATION_MS, finished.remainingMs)
-        assertEquals("05:00", PomodoroLogic.formatClock(finished.remainingMs))
+        // Focus completion auto-starts BREAK (05:00) running with FOCUS_TO_BREAK event
+        val focusFinish = PomodoroLogic.resolveWithEvent(resumed, resumed.endAtMs)
+        assertEquals(PomodoroFinishEvent.FOCUS_TO_BREAK, focusFinish.event)
+        val autoBreak = focusFinish.state
+        assertEquals(PomodoroPhase.BREAK, autoBreak.phase)
+        assertTrue(autoBreak.running)
+        assertFalse(autoBreak.paused)
+        assertTrue(autoBreak.isSessionActive)
+        assertEquals(resumed.endAtMs + PomodoroLogic.BREAK_DURATION_MS, autoBreak.endAtMs)
+        assertEquals(PomodoroLogic.BREAK_DURATION_MS, autoBreak.remainingMs)
+        assertEquals("05:00", PomodoroLogic.formatClock(autoBreak.remainingMs))
 
-        // Reset restores current phase full duration paused
-        val midBreak = PomodoroLogic.toggleStartPause(finished, 200_000L)
-        val resetBreak = PomodoroLogic.reset(midBreak)
-        assertEquals(PomodoroPhase.BREAK, resetBreak.phase)
+        // Break completion returns to idle FOCUS with BREAK_COMPLETED event
+        val breakFinish = PomodoroLogic.resolveWithEvent(autoBreak, autoBreak.endAtMs)
+        assertEquals(PomodoroFinishEvent.BREAK_COMPLETED, breakFinish.event)
+        assertEquals(PomodoroPhase.FOCUS, breakFinish.state.phase)
+        assertFalse(breakFinish.state.running)
+        assertFalse(breakFinish.state.paused)
+        assertFalse(breakFinish.state.isSessionActive)
+        assertEquals(PomodoroLogic.FOCUS_DURATION_MS, breakFinish.state.remainingMs)
+
+        // Reset returns to idle FOCUS keeping configured durations
+        val resetBreak = PomodoroLogic.reset(autoBreak, 200_000L)
+        assertEquals(PomodoroPhase.FOCUS, resetBreak.phase)
         assertFalse(resetBreak.running)
-        assertEquals(PomodoroLogic.BREAK_DURATION_MS, resetBreak.remainingMs)
+        assertFalse(resetBreak.paused)
+        assertFalse(resetBreak.isSessionActive)
+        assertEquals(PomodoroLogic.FOCUS_DURATION_MS, resetBreak.remainingMs)
 
-        // Switch phase flips to FOCUS 25:00 paused
-        val backToFocus = PomodoroLogic.switchPhase(midBreak)
+        // Switch phase flips to BREAK idle keeping durations
+        val switchedToBreak = PomodoroLogic.switchPhase(started, 200_000L)
+        assertEquals(PomodoroPhase.BREAK, switchedToBreak.phase)
+        assertFalse(switchedToBreak.running)
+        assertFalse(switchedToBreak.paused)
+        assertEquals(PomodoroLogic.BREAK_DURATION_MS, switchedToBreak.remainingMs)
+
+        val backToFocus = PomodoroLogic.switchPhase(switchedToBreak, 210_000L)
         assertEquals(PomodoroPhase.FOCUS, backToFocus.phase)
         assertFalse(backToFocus.running)
+        assertFalse(backToFocus.paused)
         assertEquals(PomodoroLogic.FOCUS_DURATION_MS, backToFocus.remainingMs)
 
         // formatClock ceiling rounding
@@ -358,6 +390,272 @@ class OzayWidgetsSuiteTest {
         assertEquals("00:02", PomodoroLogic.formatClock(1_001L))
         assertEquals("00:59", PomodoroLogic.formatClock(58_001L))
         assertEquals("01:00", PomodoroLogic.formatClock(59_001L))
+    }
+
+    @Test
+    fun pomodoroDurationOptionsSelectionAndCustom45By10Cycle() {
+        assertEquals(
+            listOf(5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 75, 90),
+            PomodoroLogic.FOCUS_OPTIONS_MIN
+        )
+        assertEquals(
+            listOf(5, 10, 15, 20, 25, 30, 45, 60),
+            PomodoroLogic.BREAK_OPTIONS_MIN
+        )
+
+        // Selection while idle updates remainingMs for focus and preserves focusMin when selecting break
+        val idleFocus = PomodoroLogic.selectFocusMinutes(PomodoroState(), 45, nowMs = 1_000L)
+        assertFalse(idleFocus.isSessionActive)
+        assertEquals(PomodoroPhase.FOCUS, idleFocus.phase)
+        assertEquals(45, idleFocus.focusMin)
+        assertEquals(45L * 60_000L, idleFocus.remainingMs)
+        assertEquals(0L, idleFocus.endAtMs)
+        assertEquals(1_000L, idleFocus.updatedAtMs)
+
+        val idleBoth = PomodoroLogic.selectBreakMinutes(idleFocus, 10, nowMs = 2_000L)
+        assertEquals(45, idleBoth.focusMin)
+        assertEquals(10, idleBoth.breakMin)
+        assertEquals(45L * 60_000L, idleBoth.remainingMs)
+        assertEquals(2_000L, idleBoth.updatedAtMs)
+
+        // Start 45 / 10 focus cycle
+        val started = PomodoroLogic.startFocus(idleBoth, nowMs = 10_000L)
+        assertEquals(PomodoroPhase.FOCUS, started.phase)
+        assertTrue(started.running)
+        assertFalse(started.paused)
+        assertTrue(started.isSessionActive)
+        assertEquals(10_000L + 45L * 60_000L, started.endAtMs)
+
+        // Selection while active keeps current timer running without overwriting remainingMs/endAtMs
+        val activePickedFocus = PomodoroLogic.selectFocusMinutes(started, 50, nowMs = 15_000L)
+        assertEquals(50, activePickedFocus.focusMin)
+        assertEquals(started.remainingMs, activePickedFocus.remainingMs)
+        assertEquals(started.endAtMs, activePickedFocus.endAtMs)
+        val activePickedBreak = PomodoroLogic.selectBreakMinutes(activePickedFocus, 15, nowMs = 16_000L)
+        assertEquals(15, activePickedBreak.breakMin)
+        assertEquals(started.remainingMs, activePickedBreak.remainingMs)
+        assertEquals(started.endAtMs, activePickedBreak.endAtMs)
+
+        // Tick 10 minutes into 45 / 10 focus
+        val ticked = PomodoroLogic.resolveCurrent(started, nowMs = 10_000L + 10L * 60_000L)
+        assertEquals(35L * 60_000L, ticked.remainingMs)
+        assertEquals("35:00", PomodoroLogic.formatClock(ticked.remainingMs))
+
+        // Pause
+        val paused = PomodoroLogic.toggleStartPause(ticked, nowMs = 10_000L + 10L * 60_000L)
+        assertFalse(paused.running)
+        assertTrue(paused.paused)
+        assertTrue(paused.isSessionActive)
+        assertEquals(0L, paused.endAtMs)
+        assertEquals(35L * 60_000L, paused.remainingMs)
+
+        // Resume after 5 minutes
+        val resumeAt = 10_000L + 15L * 60_000L
+        val resumed = PomodoroLogic.toggleStartPause(paused, nowMs = resumeAt)
+        assertTrue(resumed.running)
+        assertFalse(resumed.paused)
+        assertTrue(resumed.isSessionActive)
+        assertEquals(resumeAt + 35L * 60_000L, resumed.endAtMs)
+
+        // Focus completes -> auto-starts Break (10 dk) with FOCUS_TO_BREAK
+        val focusDone = PomodoroLogic.resolveWithEvent(resumed, nowMs = resumed.endAtMs)
+        assertEquals(PomodoroFinishEvent.FOCUS_TO_BREAK, focusDone.event)
+        assertEquals(PomodoroPhase.BREAK, focusDone.state.phase)
+        assertTrue(focusDone.state.running)
+        assertFalse(focusDone.state.paused)
+        assertTrue(focusDone.state.isSessionActive)
+        assertEquals(45, focusDone.state.focusMin)
+        assertEquals(10, focusDone.state.breakMin)
+        assertEquals(10L * 60_000L, focusDone.state.remainingMs)
+        assertEquals(resumed.endAtMs + 10L * 60_000L, focusDone.state.endAtMs)
+
+        // Break completes -> returns to idle FOCUS keeping 45 / 10 with BREAK_COMPLETED
+        val breakDone = PomodoroLogic.resolveWithEvent(focusDone.state, nowMs = focusDone.state.endAtMs)
+        assertEquals(PomodoroFinishEvent.BREAK_COMPLETED, breakDone.event)
+        assertEquals(PomodoroPhase.FOCUS, breakDone.state.phase)
+        assertFalse(breakDone.state.isSessionActive)
+        assertEquals(45, breakDone.state.focusMin)
+        assertEquals(10, breakDone.state.breakMin)
+        assertEquals(45L * 60_000L, breakDone.state.remainingMs)
+
+        // Asleep past both Focus + Break -> returns idle keeping 45 / 10 with BREAK_COMPLETED
+        val sleptPastBoth = PomodoroLogic.resolveWithEvent(
+            resumed,
+            nowMs = resumed.endAtMs + 10L * 60_000L + 5_000L
+        )
+        assertEquals(PomodoroFinishEvent.BREAK_COMPLETED, sleptPastBoth.event)
+        assertEquals(PomodoroPhase.FOCUS, sleptPastBoth.state.phase)
+        assertFalse(sleptPastBoth.state.isSessionActive)
+        assertEquals(0L, sleptPastBoth.state.endAtMs)
+        assertEquals(45, sleptPastBoth.state.focusMin)
+        assertEquals(10, sleptPastBoth.state.breakMin)
+        assertEquals(45L * 60_000L, sleptPastBoth.state.remainingMs)
+
+        // Reset from active break returns idle keeping 45 / 10
+        val resetState = PomodoroLogic.reset(focusDone.state, nowMs = focusDone.state.endAtMs - 1_000L)
+        assertEquals(PomodoroPhase.FOCUS, resetState.phase)
+        assertFalse(resetState.running)
+        assertFalse(resetState.paused)
+        assertFalse(resetState.isSessionActive)
+        assertEquals(0L, resetState.endAtMs)
+        assertEquals(45, resetState.focusMin)
+        assertEquals(10, resetState.breakMin)
+        assertEquals(45L * 60_000L, resetState.remainingMs)
+    }
+
+    @Test
+    fun pomodoroSyncParserParsesWebStructuredStringifiedNullAndIgnoredPayloads() {
+        val nowMs = 1_700_000_000_000L
+        val baseline = PomodoroState(focusMin = 25, breakMin = 5)
+
+        // Web "pomodoro 45 10" running Focus payload
+        val webFocusEnd = nowMs + 2_700_000L
+        val webFocusJson = """
+            {"timer":{"end":$webFocusEnd,"total":2700000,"label":"Ders (45 dk)","next":{"ms":600000,"label":"Mola (10 dk)"},"paused":false,"rem":2700000}}
+        """.trimIndent()
+        val parsedFocus = PomodoroSyncParser.parseTimerSyncPayload(webFocusJson, baseline, nowMs)
+        assertNotNull(parsedFocus)
+        assertEquals(PomodoroPhase.FOCUS, parsedFocus!!.phase)
+        assertTrue(parsedFocus.running)
+        assertFalse(parsedFocus.paused)
+        assertTrue(parsedFocus.isSessionActive)
+        assertEquals(45, parsedFocus.focusMin)
+        assertEquals(10, parsedFocus.breakMin)
+        assertEquals(webFocusEnd, parsedFocus.endAtMs)
+        assertEquals(2_700_000L, parsedFocus.remainingMs)
+
+        // Paused web Focus timer
+        val pausedWebJson = """
+            {"timer":{"end":$webFocusEnd,"total":2700000,"label":"Ders (45 dk)","next":{"ms":600000,"label":"Mola (10 dk)"},"paused":true,"rem":1234000}}
+        """.trimIndent()
+        val parsedPaused = PomodoroSyncParser.parseTimerSyncPayload(pausedWebJson, baseline, nowMs)
+        assertNotNull(parsedPaused)
+        assertEquals(PomodoroPhase.FOCUS, parsedPaused!!.phase)
+        assertFalse(parsedPaused.running)
+        assertTrue(parsedPaused.paused)
+        assertTrue(parsedPaused.isSessionActive)
+        assertEquals(0L, parsedPaused.endAtMs)
+        assertEquals(45, parsedPaused.focusMin)
+        assertEquals(10, parsedPaused.breakMin)
+        assertEquals(1_234_000L, parsedPaused.remainingMs)
+
+        // Web Mola phase preserves current focusMin and updates breakMin
+        val webBreakEnd = nowMs + 600_000L
+        val webBreakJson = """
+            {"timer":{"end":$webBreakEnd,"total":600000,"label":"Mola (10 dk)","next":null,"paused":false,"rem":600000}}
+        """.trimIndent()
+        val parsedBreak = PomodoroSyncParser.parseTimerSyncPayload(
+            webBreakJson,
+            PomodoroState(focusMin = 45, breakMin = 5),
+            nowMs
+        )
+        assertNotNull(parsedBreak)
+        assertEquals(PomodoroPhase.BREAK, parsedBreak!!.phase)
+        assertTrue(parsedBreak.running)
+        assertFalse(parsedBreak.paused)
+        assertEquals(45, parsedBreak.focusMin)
+        assertEquals(10, parsedBreak.breakMin)
+        assertEquals(webBreakEnd, parsedBreak.endAtMs)
+        assertEquals(600_000L, parsedBreak.remainingMs)
+
+        // Explicit structured top-level payload
+        val structuredEnd = nowMs + 300_000L
+        val structuredJson = """
+            {"running":true,"phase":"break","endTime":$structuredEnd,"remainingMs":300000,"focusMin":50,"breakMin":15}
+        """.trimIndent()
+        val parsedStructured = PomodoroSyncParser.parseTimerSyncPayload(structuredJson, baseline, nowMs)
+        assertNotNull(parsedStructured)
+        assertEquals(PomodoroPhase.BREAK, parsedStructured!!.phase)
+        assertTrue(parsedStructured.running)
+        assertEquals(50, parsedStructured.focusMin)
+        assertEquals(15, parsedStructured.breakMin)
+        assertEquals(structuredEnd, parsedStructured.endAtMs)
+        assertEquals(300_000L, parsedStructured.remainingMs)
+
+        // Explicit {"timer":null} stops session while preserving configured durations
+        val stopped = PomodoroSyncParser.parseTimerSyncPayload("""{"timer":null}""", parsedFocus, nowMs)
+        assertNotNull(stopped)
+        assertEquals(PomodoroPhase.FOCUS, stopped!!.phase)
+        assertFalse(stopped.running)
+        assertFalse(stopped.paused)
+        assertFalse(stopped.isSessionActive)
+        assertEquals(45, stopped.focusMin)
+        assertEquals(10, stopped.breakMin)
+
+        // Payloads without timer keys are ignored
+        assertNull(PomodoroSyncParser.parseTimerSyncPayload("""{"notes":["merhaba"]}""", parsedFocus, nowMs))
+        assertNull(PomodoroSyncParser.parseTimerSyncPayload("""{}""", parsedFocus, nowMs))
+
+        // Stringified "timer" JSON works cleanly
+        val innerTimer = JSONObject()
+            .put("end", nowMs + 1_800_000L)
+            .put("total", 1_800_000L)
+            .put("label", "Ders (30 dk)")
+            .put("next", JSONObject().put("ms", 300_000L).put("label", "Mola (5 dk)"))
+            .put("paused", false)
+            .put("rem", 1_800_000L)
+            .toString()
+        val stringifiedPayload = JSONObject().put("timer", innerTimer).toString()
+        val parsedStringified = PomodoroSyncParser.parseTimerSyncPayload(stringifiedPayload, baseline, nowMs)
+        assertNotNull(parsedStringified)
+        assertEquals(PomodoroPhase.FOCUS, parsedStringified!!.phase)
+        assertTrue(parsedStringified.running)
+        assertEquals(30, parsedStringified.focusMin)
+        assertEquals(5, parsedStringified.breakMin)
+
+        // Malformed JSON and stringified malformed timer are ignored safely
+        assertNull(PomodoroSyncParser.parseTimerSyncPayload("{not-json", baseline, nowMs))
+        assertNull(PomodoroSyncParser.parseTimerSyncPayload("", baseline, nowMs))
+        assertNull(PomodoroSyncParser.parseTimerSyncPayload(null, baseline, nowMs))
+        assertNull(PomodoroSyncParser.parseTimerSyncPayload("""{"timer":"{bad"}""", baseline, nowMs))
+    }
+
+    @Test
+    fun pomodoroSyncParserToWebTimerJsonMatchesOzayWebSchema() {
+        val nowMs = 1_700_000_000_000L
+
+        // Idle returns null
+        assertNull(PomodoroSyncParser.toWebTimerJson(PomodoroState(focusMin = 45, breakMin = 10), nowMs))
+
+        // Running Focus includes next Break object and paused=false
+        val runningFocus = PomodoroLogic.startFocus(
+            PomodoroState(focusMin = 45, breakMin = 10),
+            nowMs
+        )
+        val runningFocusJson = PomodoroSyncParser.toWebTimerJson(runningFocus, nowMs + 5_000L)
+        assertNotNull(runningFocusJson)
+        val focusObj = JSONObject(runningFocusJson!!)
+        assertEquals(2_700_000L, focusObj.getLong("total"))
+        assertEquals(2_695_000L, focusObj.getLong("rem"))
+        assertEquals(nowMs + 2_700_000L, focusObj.getLong("end"))
+        assertEquals("Ders (45 dk)", focusObj.getString("label"))
+        assertFalse(focusObj.getBoolean("paused"))
+        val nextObj = focusObj.getJSONObject("next")
+        assertEquals(600_000L, nextObj.getLong("ms"))
+        assertEquals("Mola (10 dk)", nextObj.getString("label"))
+
+        // Paused Focus emits paused=true and preserves remaining time
+        val pausedFocus = PomodoroLogic.toggleStartPause(runningFocus, nowMs + 10_000L)
+        val pausedFocusJson = PomodoroSyncParser.toWebTimerJson(pausedFocus, nowMs + 50_000L)
+        assertNotNull(pausedFocusJson)
+        val pausedObj = JSONObject(pausedFocusJson!!)
+        assertEquals(2_700_000L, pausedObj.getLong("total"))
+        assertEquals(2_690_000L, pausedObj.getLong("rem"))
+        assertEquals("Ders (45 dk)", pausedObj.getString("label"))
+        assertTrue(pausedObj.getBoolean("paused"))
+        assertEquals(600_000L, pausedObj.getJSONObject("next").getLong("ms"))
+
+        // Running Break emits next=null and Mola label
+        val runningBreak = PomodoroLogic.resolveCurrent(runningFocus, runningFocus.endAtMs)
+        val runningBreakJson = PomodoroSyncParser.toWebTimerJson(runningBreak, runningFocus.endAtMs)
+        assertNotNull(runningBreakJson)
+        val breakObj = JSONObject(runningBreakJson!!)
+        assertEquals(600_000L, breakObj.getLong("total"))
+        assertEquals(600_000L, breakObj.getLong("rem"))
+        assertEquals(runningFocus.endAtMs + 600_000L, breakObj.getLong("end"))
+        assertEquals("Mola (10 dk)", breakObj.getString("label"))
+        assertTrue(breakObj.isNull("next"))
+        assertFalse(breakObj.getBoolean("paused"))
     }
 
     // -------------------------------------------------------------------------
@@ -374,6 +672,7 @@ class OzayWidgetsSuiteTest {
             "app/src/main/res/layout/widget_schedule.xml",
             "app/src/main/res/layout/widget_tasks.xml",
             "app/src/main/res/layout/widget_pomodoro.xml",
+            "app/src/main/res/layout/widget_pomodoro_duration_item.xml",
             "app/src/main/res/layout/widget_music.xml",
             "app/src/main/res/layout/widget_note.xml",
             "app/src/main/res/layout/widget_mini_voice.xml"
@@ -382,6 +681,20 @@ class OzayWidgetsSuiteTest {
             val xml = readRepoFile(layoutPath)
             assertFalse("singleLine must not appear in $layoutPath", xml.contains("singleLine", ignoreCase = true))
         }
+
+        val pomoLayout = readRepoFile("app/src/main/res/layout/widget_pomodoro.xml")
+        for (requiredId in listOf("pomoFocusList", "pomoBreakList", "pomoStartBtn", "pomoToggleBtn", "pomoResetBtn")) {
+            assertTrue("Missing $requiredId in widget_pomodoro.xml", pomoLayout.contains("@+id/$requiredId"))
+        }
+        val forbiddenArrowSymbols = listOf("▲", "▼", "◀", "▶", "←", "→", "‹", "›", "&lt;", "&gt;")
+        for (symbol in forbiddenArrowSymbols) {
+            assertFalse("Forbidden arrow symbol '$symbol' in widget_pomodoro.xml", pomoLayout.contains(symbol))
+        }
+        assertFalse(
+            "Forbidden +/-/</> button text in widget_pomodoro.xml",
+            Regex("""android:text\s*=\s*"\s*[<>+\-]\s*"""").containsMatchIn(pomoLayout)
+        )
+        assertFalse("ImageButton forbidden in widget_pomodoro.xml", pomoLayout.contains("ImageButton"))
 
         val noteLayout = readRepoFile("app/src/main/res/layout/widget_note.xml")
         val noteBodyRegex = Regex("""<TextView\b[^>]*android:id="@\+id/noteBody"[^>]*>""", RegexOption.DOT_MATCHES_ALL)
@@ -406,23 +719,43 @@ class OzayWidgetsSuiteTest {
             )
         }
 
-        val providers = listOf(
+        val nonTemplateProviders = listOf(
             "app/src/main/java/com/emr9402/ozayskydive/OzayWidgetProvider.kt",
             "app/src/main/java/com/emr9402/ozayskydive/ScheduleWidgetProvider.kt",
             "app/src/main/java/com/emr9402/ozayskydive/TasksWidgetProvider.kt",
-            "app/src/main/java/com/emr9402/ozayskydive/PomodoroWidgetProvider.kt",
             "app/src/main/java/com/emr9402/ozayskydive/MusicWidgetProvider.kt",
             "app/src/main/java/com/emr9402/ozayskydive/NoteWidgetProvider.kt",
             "app/src/main/java/com/emr9402/ozayskydive/MiniVoiceWidgetProvider.kt"
         )
-        for (providerPath in providers) {
+        for (providerPath in nonTemplateProviders) {
             val code = readRepoFile(providerPath)
             assertTrue("Missing FLAG_UPDATE_CURRENT in $providerPath", code.contains("FLAG_UPDATE_CURRENT"))
             assertTrue("Missing FLAG_IMMUTABLE in $providerPath", code.contains("FLAG_IMMUTABLE"))
             assertFalse("FLAG_MUTABLE forbidden in $providerPath", code.contains("FLAG_MUTABLE"))
         }
 
+        val pomoProvider = readRepoFile("app/src/main/java/com/emr9402/ozayskydive/PomodoroWidgetProvider.kt")
+        for (requiredToken in listOf(
+            "FLAG_IMMUTABLE",
+            "FLAG_UPDATE_CURRENT",
+            "FLAG_MUTABLE",
+            "setPendingIntentTemplate",
+            "notifyAppWidgetViewDataChanged",
+            "PomodoroDurationService",
+            "Intent(context, PomodoroWidgetProvider::class.java)"
+        )) {
+            assertTrue("Missing $requiredToken in PomodoroWidgetProvider.kt", pomoProvider.contains(requiredToken))
+        }
+
         val manifest = readRepoFile("app/src/main/AndroidManifest.xml")
+        assertTrue(
+            "Missing PomodoroDurationService in AndroidManifest.xml",
+            manifest.contains("PomodoroDurationService")
+        )
+        assertTrue(
+            "Missing BIND_REMOTEVIEWS permission in AndroidManifest.xml",
+            manifest.contains("android.permission.BIND_REMOTEVIEWS")
+        )
         val stringsXml = readRepoFile("app/src/main/res/values/strings.xml")
         val expectedReceivers = listOf(
             Triple(".OzayWidgetProvider", "widget_label", "Özay &amp; Skydive"),
@@ -445,7 +778,11 @@ class OzayWidgetsSuiteTest {
         val mainActivity = readRepoFile("app/src/main/java/com/emr9402/ozayskydive/MainActivity.kt")
         assertTrue(mainActivity.contains("fun updateWidgetData("))
         assertTrue(mainActivity.contains("'schedProfile'"))
+        assertTrue(mainActivity.contains("'timer'"))
         assertTrue(mainActivity.contains("Storage.prototype.setItem"))
         assertTrue(mainActivity.contains("OZAY_WIDGET_HOOK_JS"))
+        assertTrue(mainActivity.contains("PomodoroSyncParser"))
+        assertTrue(mainActivity.contains("PomodoroWidgetProvider"))
+        assertTrue(mainActivity.contains("__ozaySuppressTimerSync"))
     }
 }
