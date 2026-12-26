@@ -24,6 +24,11 @@
     <string name="widget_pomo_phase_ready">Hazır</string>
     <string name="widget_pomo_start">Başlat</string>
     <string name="widget_pomo_reset_desc">Sayacı sıfırla</string>
+    <string name="widget_pomo_focus_col">Odak</string>
+    <string name="widget_pomo_break_col">Mola</string>
+    <string name="widget_pomo_pause">Duraklat</string>
+    <string name="widget_pomo_resume">Devam</string>
+    <string name="widget_pomo_reset">Sıfırla</string>
     <string name="widget_music_label">Özay Müzik</string>
     <string name="widget_music_desc">Favori çalma listelerini tek dokunuşla aç.</string>
     <string name="widget_music_open_ytm">YouTube Music aç</string>

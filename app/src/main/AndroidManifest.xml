@@ -150,6 +150,11 @@
                 android:resource="@xml/pomodoro_widget_info" />
         </receiver>
 
+        <service
+            android:name=".PomodoroDurationService"
+            android:exported="false"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
+
         <receiver
             android:name=".MusicWidgetProvider"
             android:exported="true"

@@ -2,7 +2,10 @@ package com.emr9402.ozayskydive
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Rect
@@ -73,6 +76,18 @@ class MainActivity : AppCompatActivity() {
     private var panelAnimToken: Int = 0
     private var webPageLoaded = false
     private var pendingFocusChatInput = false
+    private var pomoReceiverRegistered = false
+
+    private val pomoWidgetReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != PomodoroWidgetProvider.ACTION_POMO_STATE_CHANGED) return
+            runOnUiThread {
+                if (webPageLoaded && !isFinishing && !isDestroyed) {
+                    pushPomodoroStateToWebView()
+                }
+            }
+        }
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -346,6 +361,9 @@ class MainActivity : AppCompatActivity() {
                 webPageLoaded = true
                 webView.evaluateJavascript(OZAY_UI_CLEANUP_JS, null)
                 webView.evaluateJavascript(OZAY_WIDGET_HOOK_JS, null)
+                if (PomodoroStore.isDirtyForWeb(this@MainActivity)) {
+                    pushPomodoroStateToWebView()
+                }
                 syncOzayFromWebView()
                 if (pendingFocusChatInput) {
                     pendingFocusChatInput = false
@@ -422,8 +440,39 @@ class MainActivity : AppCompatActivity() {
             if (root.length() == 0) return
 
             var keyChanged = false
+            var shouldPushPomoToWeb = false
             synchronized(ozaySyncLock) {
                 val snapshot = OzayContextStore.mergeAndSaveRawJson(this@MainActivity, trimmed)
+                try {
+                    val hasStructuredTimer = root.has("running") &&
+                        (root.has("phase") || root.has("endTime") || root.has("endAtMs") || root.has("remainingMs"))
+                    val timerChanged = root.optBoolean("__timerChanged", false)
+                    val timerExplicit = root.optBoolean("__timerExplicit", false)
+                    val hasNonNullTimer = root.has("timer") && !root.isNull("timer") &&
+                        root.optString("timer", "").let { it.isNotBlank() && it != "null" }
+                    val hasTimerPayload = timerChanged || timerExplicit || hasNonNullTimer || hasStructuredTimer
+                    if (hasTimerPayload) {
+                        if (PomodoroStore.isDirtyForWeb(this@MainActivity) && !timerChanged) {
+                            shouldPushPomoToWeb = true
+                        } else {
+                            val nowMs = System.currentTimeMillis()
+                            val currentPomo = PomodoroStore.load(this@MainActivity)
+                            val updatedPomo = PomodoroSyncParser.parseTimerSyncPayload(trimmed, currentPomo, nowMs)
+                            if (updatedPomo != null) {
+                                PomodoroStore.save(this@MainActivity, updatedPomo, markDirtyForWeb = false)
+                                try {
+                                    PomodoroWidgetProvider.syncAlarmForState(this@MainActivity, updatedPomo, nowMs)
+                                } catch (_: Exception) {}
+                                try {
+                                    PomodoroWidgetProvider.requestUpdateAll(
+                                        this@MainActivity,
+                                        notifyPickerLists = !updatedPomo.isSessionActive
+                                    )
+                                } catch (_: Exception) {}
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
                 try {
                     OzayWidgetBroadcaster.broadcastUpdateAll(this@MainActivity)
                 } catch (_: Exception) {}
@@ -456,12 +505,47 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+            if (shouldPushPomoToWeb) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && webPageLoaded) {
+                        pushPomodoroStateToWebView()
+                    }
+                }
+            }
             if (keyChanged) {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) refreshStatus()
                 }
             }
         } catch (_: Exception) {}
+    }
+
+    private fun pushPomodoroStateToWebView() {
+        if (!webPageLoaded || isFinishing || isDestroyed) return
+        val state = PomodoroStore.load(this)
+        val webTimerJson = PomodoroSyncParser.toWebTimerJson(state, System.currentTimeMillis())
+        PomodoroStore.clearDirtyForWeb(this)
+        webView.evaluateJavascript(buildPushTimerToWebJs(webTimerJson), null)
+    }
+
+    private fun buildPushTimerToWebJs(timerJson: String?): String {
+        val payloadExpr = timerJson?.takeIf { it.isNotBlank() } ?: "null"
+        return "(function(){" +
+            "try{" +
+                "window.__ozaySuppressTimerSync=true;" +
+                "var payload=$payloadExpr;" +
+                "if(!payload){" +
+                    "if(typeof stop==='function'){stop();}" +
+                    "else{try{localStorage.setItem('timer','null');}catch(_l){}try{T=null;}catch(_t){}if(typeof pill==='function')pill();}" +
+                "}else{" +
+                    "try{localStorage.setItem('timer',JSON.stringify(payload));}catch(_l){}" +
+                    "try{T=payload;}catch(_t){}" +
+                    "if(typeof pill==='function')pill();" +
+                    "if(typeof syncFsWakeLock==='function')syncFsWakeLock();" +
+                "}" +
+            "}catch(_e){}" +
+            "finally{setTimeout(function(){window.__ozaySuppressTimerSync=false;},250);}" +
+        "})()"
     }
 
     private fun syncOzayFromWebView() {
@@ -759,8 +843,34 @@ class MainActivity : AppCompatActivity() {
         refreshStatus()
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!pomoReceiverRegistered) {
+            ContextCompat.registerReceiver(
+                this,
+                pomoWidgetReceiver,
+                IntentFilter(PomodoroWidgetProvider.ACTION_POMO_STATE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            pomoReceiverRegistered = true
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (pomoReceiverRegistered) {
+            try {
+                unregisterReceiver(pomoWidgetReceiver)
+            } catch (_: IllegalArgumentException) {}
+            pomoReceiverRegistered = false
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        if (webPageLoaded && PomodoroStore.isDirtyForWeb(this)) {
+            pushPomodoroStateToWebView()
+        }
         syncOzayFromWebView()
         refreshStatus()
         startPeriodicKeySync()
@@ -843,7 +953,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val OZAY_SYNC_JS =
             "(function(){" +
-                "var keys=['playlists','musicPlat','contacts','notes','todos','homeworks','sched','schedProfile','cfg'];" +
+                "var keys=['playlists','musicPlat','contacts','notes','todos','homeworks','sched','schedProfile','cfg','timer'];" +
                 "var out={};" +
                 "for(var i=0;i<keys.length;i++){" +
                     "var k=keys[i];" +
@@ -854,6 +964,7 @@ class MainActivity : AppCompatActivity() {
                         "}" +
                     "}catch(_e){}" +
                 "}" +
+                "if(out.timer&&typeof out.timer==='object'){out.__timerExplicit=true;}" +
                 "if(Object.keys(out).length===0)return '';" +
                 "var s=JSON.stringify(out);" +
                 "try{" +
@@ -871,10 +982,11 @@ class MainActivity : AppCompatActivity() {
                 "if(window.__ozayWidgetHookInstalled)return;" +
                 "if(typeof Storage==='undefined'||!Storage.prototype)return;" +
                 "window.__ozayWidgetHookInstalled=true;" +
-                "var keys=['sched','schedProfile','homeworks','todos','notes','playlists','musicPlat','contacts','cfg'];" +
+                "var keys=['sched','schedProfile','homeworks','todos','notes','playlists','musicPlat','contacts','cfg','timer'];" +
                 "var watched={};" +
                 "for(var i=0;i<keys.length;i++){watched[keys[i]]=1;}" +
                 "var removed={};" +
+                "var timerMutated=false;" +
                 "var timer=null;" +
                 "function isWatched(k){return Object.prototype.hasOwnProperty.call(watched,String(k));}" +
                 "function isLocal(ctx){try{return ctx===window.localStorage;}catch(_e){return false;}}" +
@@ -894,14 +1006,21 @@ class MainActivity : AppCompatActivity() {
                                 "out[k]=null;" +
                             "}" +
                         "}" +
-                        "if(!hasAny){removed={};return;}" +
+                        "if(timerMutated){" +
+                            "out.__timerChanged=true;" +
+                            "if(!Object.prototype.hasOwnProperty.call(out,'timer')){out.timer=null;}" +
+                            "hasAny=true;" +
+                        "}" +
+                        "if(!hasAny){removed={};timerMutated=false;return;}" +
                         "var s=JSON.stringify(out);" +
                         "if(window.OzayBridge&&typeof window.OzayBridge.updateWidgetData==='function'){" +
                             "window.OzayBridge.updateWidgetData(s);" +
                             "removed={};" +
+                            "timerMutated=false;" +
                         "}else if(window.OzayBridge&&typeof window.OzayBridge.syncOzayContext==='function'){" +
                             "window.OzayBridge.syncOzayContext(s);" +
                             "removed={};" +
+                            "timerMutated=false;" +
                         "}" +
                     "}catch(_e){}" +
                 "}" +
@@ -913,7 +1032,16 @@ class MainActivity : AppCompatActivity() {
                 "if(typeof origSet==='function'){" +
                     "Storage.prototype.setItem=function(k,v){" +
                         "var res=origSet.apply(this,arguments);" +
-                        "try{if(isLocal(this)&&isWatched(k)){delete removed[String(k)];scheduleSync();}}catch(_e){}" +
+                        "try{" +
+                            "var ks=String(k);" +
+                            "if(isLocal(this)&&isWatched(ks)){" +
+                                "if(ks==='timer'){" +
+                                    "if(!window.__ozaySuppressTimerSync){delete removed[ks];timerMutated=true;scheduleSync();}" +
+                                "}else{" +
+                                    "delete removed[ks];scheduleSync();" +
+                                "}" +
+                            "}" +
+                        "}catch(_e){}" +
                         "return res;" +
                     "};" +
                 "}" +
@@ -921,7 +1049,16 @@ class MainActivity : AppCompatActivity() {
                 "if(typeof origRemove==='function'){" +
                     "Storage.prototype.removeItem=function(k){" +
                         "var res=origRemove.apply(this,arguments);" +
-                        "try{if(isLocal(this)&&isWatched(k)){removed[String(k)]=1;scheduleSync();}}catch(_e){}" +
+                        "try{" +
+                            "var ks=String(k);" +
+                            "if(isLocal(this)&&isWatched(ks)){" +
+                                "if(ks==='timer'){" +
+                                    "if(!window.__ozaySuppressTimerSync){removed[ks]=1;timerMutated=true;scheduleSync();}" +
+                                "}else{" +
+                                    "removed[ks]=1;scheduleSync();" +
+                                "}" +
+                            "}" +
+                        "}catch(_e){}" +
                         "return res;" +
                     "};" +
                 "}" +
@@ -929,7 +1066,19 @@ class MainActivity : AppCompatActivity() {
                 "if(typeof origClear==='function'){" +
                     "Storage.prototype.clear=function(){" +
                         "var res=origClear.apply(this,arguments);" +
-                        "try{if(isLocal(this)){for(var i=0;i<keys.length;i++){removed[keys[i]]=1;}scheduleSync();}}catch(_e){}" +
+                        "try{" +
+                            "if(isLocal(this)){" +
+                                "for(var i=0;i<keys.length;i++){" +
+                                    "var ck=keys[i];" +
+                                    "if(ck==='timer'){" +
+                                        "if(!window.__ozaySuppressTimerSync){removed[ck]=1;timerMutated=true;}" +
+                                    "}else{" +
+                                        "removed[ck]=1;" +
+                                    "}" +
+                                "}" +
+                                "scheduleSync();" +
+                            "}" +
+                        "}catch(_e){}" +
                         "return res;" +
                     "};" +
                 "}" +
@@ -938,11 +1087,27 @@ class MainActivity : AppCompatActivity() {
                         "try{" +
                             "if(e&&e.storageArea&&!isLocal(e.storageArea))return;" +
                             "if(!e||e.key===null){" +
-                                "for(var i=0;i<keys.length;i++){removed[keys[i]]=1;}" +
+                                "for(var i=0;i<keys.length;i++){" +
+                                    "var sk=keys[i];" +
+                                    "if(sk==='timer'){" +
+                                        "if(!window.__ozaySuppressTimerSync){removed[sk]=1;timerMutated=true;}" +
+                                    "}else{" +
+                                        "removed[sk]=1;" +
+                                    "}" +
+                                "}" +
                                 "scheduleSync();" +
                             "}else if(isWatched(e.key)){" +
-                                "if(e.newValue===null){removed[String(e.key)]=1;}else{delete removed[String(e.key)];}" +
-                                "scheduleSync();" +
+                                "var ek=String(e.key);" +
+                                "if(ek==='timer'){" +
+                                    "if(!window.__ozaySuppressTimerSync){" +
+                                        "if(e.newValue===null){removed[ek]=1;}else{delete removed[ek];}" +
+                                        "timerMutated=true;" +
+                                        "scheduleSync();" +
+                                    "}" +
+                                "}else{" +
+                                    "if(e.newValue===null){removed[ek]=1;}else{delete removed[ek];}" +
+                                    "scheduleSync();" +
+                                "}" +
                             "}" +
                         "}catch(_e){}" +
                     "});" +
