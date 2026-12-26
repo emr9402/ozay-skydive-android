@@ -175,6 +175,11 @@ class OzayAccessibilityService : AccessibilityService() {
     @Volatile
     private var overlayWantedByUser: Boolean = false
     private var snapAnimator: ValueAnimator? = null
+    private var screenGuideView: OpenskyOverlayView? = null
+    private var screenGuideAttached: Boolean = false
+    @Volatile
+    private var activeNumberedElements: List<NumberedScreenElement> = emptyList()
+    private var highlightAutoHideRunnable: Runnable? = null
 
     @Volatile
     private var activeConfirmLatch: CountDownLatch? = null
@@ -267,6 +272,7 @@ class OzayAccessibilityService : AccessibilityService() {
             val v = overlayView ?: return@post
             if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) {
                 hideDismissTarget(immediate = true)
+                hideScreenGuideOverlay(clearNumbers = true)
                 orbCloseBtn?.alpha = 1f
                 snapAnimator?.cancel()
                 snapAnimator = null
@@ -284,6 +290,7 @@ class OzayAccessibilityService : AccessibilityService() {
         stopTask()
         clearAnnotations()
         removeAnnotationOverlay()
+        removeScreenGuideWindow()
         hideOverlay()
         try { cameraManager?.unregisterTorchCallback(torchCallback) } catch (_: Exception) {}
         speechRecognizer?.destroy()
@@ -314,7 +321,20 @@ class OzayAccessibilityService : AccessibilityService() {
     }
 
     private fun enqueueOrRunGoal(rawText: String) {
-        val clean = TurkishText.fixSpeechTypos(TurkishText.resolveSelfCorrection(rawText.trim()))
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return
+        val preParsed = LocalCommandParser.parse(trimmed, hasActiveNumberOverlay = activeNumberedElements.isNotEmpty())
+        if (preParsed is LocalCommand.StopCancel) {
+            stopTask()
+            hideScreenGuideOverlay(clearNumbers = true)
+            return
+        }
+        if (preParsed is LocalCommand.HideNumbers) {
+            hideScreenGuideOverlay(clearNumbers = true)
+            setStatus("✓ Numaralar gizlendi", "#34D399")
+            return
+        }
+        val clean = TurkishText.fixSpeechTypos(TurkishText.resolveSelfCorrection(trimmed))
         if (clean.isEmpty()) return
         if (running.get()) {
             setStatus("⏳ Önceki komut çalışıyor, ■ ile durdurabilirsin.", "#FBBF24")
@@ -1643,6 +1663,7 @@ class OzayAccessibilityService : AccessibilityService() {
         cancelPendingConfirm()
         clearAnnotations()
         removeAnnotationOverlay()
+        removeScreenGuideWindow()
         overlayView?.let { v ->
             try { wm?.removeView(v) } catch (_: Exception) {}
         }
@@ -1703,6 +1724,7 @@ class OzayAccessibilityService : AccessibilityService() {
         stopFlag.set(true)
         running.set(false)
         clearAnnotations()
+        hideScreenGuideOverlay(clearNumbers = true)
         listeningSession.set(false)
         cancelPendingConfirm()
         commitRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -2626,20 +2648,348 @@ class OzayAccessibilityService : AccessibilityService() {
         return launchAppByNameWithStatus(nameOrPkg) != AppLaunchResult.NOT_FOUND
     }
 
+    private fun ensureScreenGuideWindow(): OpenskyOverlayView? {
+        screenGuideView?.let { existing ->
+            if (screenGuideAttached) return existing
+        }
+        val windowManager = wm ?: (getSystemService(WINDOW_SERVICE) as? WindowManager)?.also { wm = it }
+            ?: return null
+        val view = screenGuideView ?: OpenskyOverlayView(this).also {
+            it.visibility = View.GONE
+            screenGuideView = it
+        }
+        val overlayType = if (Settings.canDrawOverlays(this)) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        return try {
+            windowManager.addView(view, params)
+            screenGuideAttached = true
+            view
+        } catch (_: Exception) {
+            screenGuideAttached = false
+            null
+        }
+    }
+
+    private fun hideScreenGuideOverlay(clearNumbers: Boolean = true) {
+        if (clearNumbers) {
+            activeNumberedElements = emptyList()
+        }
+        mainHandler.post {
+            highlightAutoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+            highlightAutoHideRunnable = null
+            val view = screenGuideView ?: return@post
+            if (clearNumbers || !view.hasNumberedItems()) {
+                view.clearAll()
+                view.visibility = View.GONE
+            } else {
+                view.clearHighlightOnly()
+            }
+        }
+    }
+
+    private fun removeScreenGuideWindow() {
+        activeNumberedElements = emptyList()
+        val runCleanup = {
+            highlightAutoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+            highlightAutoHideRunnable = null
+            screenGuideView?.let { view ->
+                view.clearAll()
+                if (screenGuideAttached) {
+                    try { wm?.removeView(view) } catch (_: Exception) {}
+                }
+            }
+            screenGuideView = null
+            screenGuideAttached = false
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runCleanup()
+        } else {
+            mainHandler.post(runCleanup)
+        }
+    }
+
+    private fun collectScreenElements(
+        root: AccessibilityNodeInfo?,
+        includeNonClickable: Boolean
+    ): List<RawScreenElement> {
+        if (root == null) return emptyList()
+        val result = ArrayList<RawScreenElement>(64)
+        val tmpRect = Rect()
+        val maxNodes = 600
+        val maxDepth = 40
+
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > maxDepth || result.size >= maxNodes) return
+            try {
+                if (!node.isVisibleToUser) return
+                val isClickable = node.isClickable && node.isEnabled
+                val text = node.text?.toString().orEmpty().trim()
+                val desc = node.contentDescription?.toString().orEmpty().trim()
+                val viewId = node.viewIdResourceName.orEmpty().trim()
+                if (isClickable || (includeNonClickable && (text.isNotEmpty() || desc.isNotEmpty() || viewId.isNotEmpty()))) {
+                    node.getBoundsInScreen(tmpRect)
+                    if (tmpRect.width() > 4 && tmpRect.height() > 4) {
+                        result.add(
+                            RawScreenElement(
+                                bounds = UiBounds(tmpRect.left, tmpRect.top, tmpRect.right, tmpRect.bottom),
+                                text = text,
+                                contentDescription = desc,
+                                viewId = viewId,
+                                clickable = isClickable
+                            )
+                        )
+                    }
+                }
+                val count = node.childCount
+                for (i in 0 until count) {
+                    if (result.size >= maxNodes) break
+                    visit(node.getChild(i), depth + 1)
+                }
+            } catch (_: Exception) {}
+        }
+
+        visit(root, 0)
+        return result
+    }
+
+    private fun findLiveClickableNearBounds(
+        root: AccessibilityNodeInfo?,
+        target: UiBounds
+    ): AccessibilityNodeInfo? {
+        if (root == null) return null
+        val tmpRect = Rect()
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestDist = Int.MAX_VALUE
+        var visited = 0
+
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 40 || visited >= 600) return
+            visited++
+            try {
+                if (!node.isVisibleToUser) return
+                if (node.isClickable && node.isEnabled) {
+                    node.getBoundsInScreen(tmpRect)
+                    val dx = abs(tmpRect.centerX() - target.centerX)
+                    val dy = abs(tmpRect.centerY() - target.centerY)
+                    val dist = dx + dy
+                    if (dx <= 28 && dy <= 28 && dist < bestDist) {
+                        bestDist = dist
+                        bestNode = node
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    visit(node.getChild(i), depth + 1)
+                }
+            } catch (_: Exception) {}
+        }
+
+        visit(root, 0)
+        return bestNode
+    }
+
+    private fun performVerticalScroll(scrollDown: Boolean): Boolean {
+        val dm = resources.displayMetrics
+        val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
+        val h = dm.heightPixels.toFloat().coerceAtLeast(200f)
+        val x = w * 0.50f
+        val startY = if (scrollDown) h * 0.74f else h * 0.28f
+        val endY = if (scrollDown) h * 0.28f else h * 0.74f
+        val path = Path().apply {
+            moveTo(x, startY)
+            lineTo(x, endY)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 280L)
+        val dispatched = try {
+            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        } catch (_: Exception) {
+            false
+        }
+        if (dispatched) return true
+
+        val root = getActiveAppRootNode() ?: return false
+        val scrollable = findNodeRecursive(root) { it.isVisibleToUser && it.isScrollable } ?: return false
+        val action = if (scrollDown) {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        } else {
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        }
+        return try {
+            scrollable.performAction(action)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun executeShowNumberedButtons() {
+        val root = getActiveAppRootNode()
+        val dm = resources.displayMetrics
+        val rawElements = collectScreenElements(root, includeNonClickable = false)
+        val numbered = OpenskyScreenUtils.filterAndNumberClickableElements(
+            candidates = rawElements,
+            screenWidth = dm.widthPixels,
+            screenHeight = dm.heightPixels
+        )
+        if (numbered.isEmpty()) {
+            setStatus("⚠ Ekranda tıklanabilir öğe bulunamadı.", "#F59E0B")
+            return
+        }
+        activeNumberedElements = numbered
+        mainHandler.post {
+            highlightAutoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+            highlightAutoHideRunnable = null
+            val view = ensureScreenGuideWindow() ?: run {
+                setStatus("⚠ Numaralandırma katmanı açılamadı.", "#F59E0B")
+                return@post
+            }
+            view.showNumbers(numbered)
+            view.visibility = View.VISIBLE
+        }
+        setStatus("✓ ${numbered.size} buton numaralandı (ör. '3'e bas')", "#34D399")
+    }
+
+    private fun executeTapNumberedButton(number: Int) {
+        val items = activeNumberedElements
+        if (items.isEmpty()) {
+            setStatus("⚠ Önce 'numaraları göster' de.", "#F59E0B")
+            return
+        }
+        val target = items.firstOrNull { it.number == number }
+        if (target == null) {
+            setStatus("⚠ $number numarası ekranda yok (1-${items.size}).", "#F59E0B")
+            return
+        }
+        hideScreenGuideOverlay(clearNumbers = true)
+        sleepInterruptible(60L)
+        val liveNode = findLiveClickableNearBounds(getActiveAppRootNode(), target.bounds)
+        val tapped = if (liveNode != null) {
+            tapNodeOrBounds(liveNode)
+        } else {
+            performTap(target.bounds.centerX, target.bounds.centerY)
+            true
+        }
+        val labelSuffix = target.label.takeIf { it.isNotBlank() }?.let { " (${it.take(24)})" }.orEmpty()
+        setStatus(
+            if (tapped) "✓ #$number$labelSuffix tıklandı" else "⚠ #$number tıklanamadı.",
+            if (tapped) "#34D399" else "#F59E0B"
+        )
+    }
+
+    private fun executeHighlightElement(query: String) {
+        val dm = resources.displayMetrics
+        val elements = collectScreenElements(getActiveAppRootNode(), includeNonClickable = true)
+        val match = OpenskyScreenUtils.findBestHighlightMatch(
+            query = query,
+            candidates = elements,
+            screenWidth = dm.widthPixels,
+            screenHeight = dm.heightPixels
+        )
+        if (match == null) {
+            setStatus("⚠ Ekranda '$query' bulunamadı.", "#F59E0B")
+            return
+        }
+        val displayLabel = match.label.ifBlank { query }
+        mainHandler.post {
+            highlightAutoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+            val view = ensureScreenGuideWindow() ?: run {
+                setStatus("⚠ İşaretleme katmanı açılamadı.", "#F59E0B")
+                return@post
+            }
+            view.showHighlight(match.element.bounds, displayLabel)
+            view.visibility = View.VISIBLE
+            val hideRunnable = Runnable {
+                highlightAutoHideRunnable = null
+                val curView = screenGuideView ?: return@Runnable
+                if (activeNumberedElements.isNotEmpty() && curView.hasNumberedItems()) {
+                    curView.clearHighlightOnly()
+                } else {
+                    curView.clearAll()
+                    curView.visibility = View.GONE
+                }
+            }
+            highlightAutoHideRunnable = hideRunnable
+            mainHandler.postDelayed(hideRunnable, OpenskyScreenUtils.HIGHLIGHT_DURATION_MS)
+        }
+        setStatus("✦ '$displayLabel' işaretlendi (3 sn)", "#34D399")
+    }
+
     private fun tryInstantLocalCommand(goal: String): Boolean {
-        val resolved = TurkishText.resolveSelfCorrection(goal)
-        val g = TurkishText.foldTrWords(resolved)
-        if (!LocalShortcutGuard.isShortSingleCommand(resolved, g)) return false
-        return when {
-            g == "el fenerini ac" || g == "feneri ac" || g == "flasi ac" || g == "fener ac" -> {
-                showActionOutcome(executeToggleFlashlight("on"))
+        val cmd = LocalCommandParser.parse(
+            rawInput = goal,
+            hasActiveNumberOverlay = activeNumberedElements.isNotEmpty()
+        ) ?: return false
+        return when (cmd) {
+            LocalCommand.StopCancel -> {
+                stopTask()
+                hideScreenGuideOverlay(clearNumbers = true)
                 true
             }
-            g == "el fenerini kapat" || g == "feneri kapat" || g == "flasi kapat" || g == "fener kapat" -> {
-                showActionOutcome(executeToggleFlashlight("off"))
+            LocalCommand.ScrollDown -> {
+                val ok = performVerticalScroll(scrollDown = true)
+                setStatus(
+                    if (ok) "↓ Aşağı kaydırıldı" else "⚠ Aşağı kaydırılamadı.",
+                    if (ok) "#34D399" else "#F59E0B"
+                )
                 true
             }
-            LocalShortcutGuard.isLocalScreenshotCommand(g) -> {
+            LocalCommand.ScrollUp -> {
+                val ok = performVerticalScroll(scrollDown = false)
+                setStatus(
+                    if (ok) "↑ Yukarı kaydırıldı" else "⚠ Yukarı kaydırılamadı.",
+                    if (ok) "#34D399" else "#F59E0B"
+                )
+                true
+            }
+            LocalCommand.GoBack -> {
+                val ok = performGlobalAction(GLOBAL_ACTION_BACK)
+                setStatus(if (ok) "← Geri gidildi" else "⚠ Geri gidilemedi.", if (ok) "#34D399" else "#F59E0B")
+                true
+            }
+            LocalCommand.GoHome -> {
+                hideScreenGuideOverlay(clearNumbers = true)
+                val ok = performGlobalAction(GLOBAL_ACTION_HOME)
+                setStatus(if (ok) "⌂ Ana ekrana dönüldü" else "⚠ Ana ekrana dönülemedi.", if (ok) "#34D399" else "#F59E0B")
+                true
+            }
+            LocalCommand.OpenRecents -> {
+                hideScreenGuideOverlay(clearNumbers = true)
+                val ok = performGlobalAction(GLOBAL_ACTION_RECENTS)
+                setStatus(if (ok) "▢ Son uygulamalar açıldı" else "⚠ Son uygulamalar açılamadı.", if (ok) "#34D399" else "#F59E0B")
+                true
+            }
+            LocalCommand.OpenNotifications -> {
+                val ok = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+                setStatus(if (ok) "🔔 Bildirimler açıldı" else "⚠ Bildirimler açılamadı.", if (ok) "#34D399" else "#F59E0B")
+                true
+            }
+            LocalCommand.VolumeUp -> {
+                showActionOutcome(executeSetVolume("media", "up", -1), speakOnSuccess = false)
+                true
+            }
+            LocalCommand.VolumeDown -> {
+                showActionOutcome(executeSetVolume("media", "down", -1), speakOnSuccess = false)
+                true
+            }
+            LocalCommand.VolumeMute -> {
+                showActionOutcome(executeSetVolume("media", "mute", 0), speakOnSuccess = false)
+                true
+            }
+            is LocalCommand.Flashlight -> {
+                showActionOutcome(executeToggleFlashlight(if (cmd.turnOn) "on" else "off"))
+                true
+            }
+            LocalCommand.TakeScreenshot -> {
                 val ok = takeAndSaveScreenshot()
                 setStatus(
                     if (ok) "✓ Ekran görüntüsü kaydedildi" else "⚠ Ekran görüntüsü alınamadı.",
@@ -2647,26 +2997,37 @@ class OzayAccessibilityService : AccessibilityService() {
                 )
                 true
             }
-            Regex("^(.+?)\\s+(?:ac|uygulamasini ac)$").matches(g) &&
-                LocalShortcutGuard.canUseOpenAppShortcut(resolved, g) -> {
-                val appName = g
-                    .replace(Regex("\\s+uygulamasini\\s+ac$"), "")
-                    .replace(Regex("\\s+ac$"), "")
-                    .trim()
-                when (launchAppByNameWithStatus(appName)) {
+            LocalCommand.ShowNumbers -> {
+                executeShowNumberedButtons()
+                true
+            }
+            LocalCommand.HideNumbers -> {
+                hideScreenGuideOverlay(clearNumbers = true)
+                setStatus("✓ Numaralar gizlendi", "#34D399")
+                true
+            }
+            is LocalCommand.TapNumber -> {
+                executeTapNumberedButton(cmd.number)
+                true
+            }
+            is LocalCommand.HighlightTarget -> {
+                executeHighlightElement(cmd.query)
+                true
+            }
+            is LocalCommand.OpenApp -> {
+                when (launchAppByNameWithStatus(cmd.appName)) {
                     AppLaunchResult.LAUNCHED -> {
-                        setStatus("✓ $appName açıldı", "#34D399")
-                        speak("$appName açıldı.")
+                        setStatus("✓ ${cmd.appName} açıldı", "#34D399")
+                        speak("${cmd.appName} açıldı.")
                         true
                     }
                     AppLaunchResult.ALREADY_FOREGROUND -> {
-                        setStatus("✓ Zaten $appName içindesin", "#34D399")
+                        setStatus("✓ Zaten ${cmd.appName} içindesin", "#34D399")
                         true
                     }
                     AppLaunchResult.NOT_FOUND -> false
                 }
             }
-            else -> false
         }
     }
 
