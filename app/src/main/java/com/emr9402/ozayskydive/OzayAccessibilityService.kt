@@ -2029,87 +2029,126 @@ class OzayAccessibilityService : AccessibilityService() {
         val entryHasText: Boolean
     )
 
+    private fun findSendButton(
+        rootNode: AccessibilityNodeInfo?,
+        screenW: Int = getPhysicalScreenDimensions().first,
+        screenH: Int = getPhysicalScreenDimensions().second,
+        requiredPackageSet: Set<String>? = null,
+        preferredEntryBounds: UiBounds? = null
+    ): AccessibilityNodeInfo? {
+        if (rootNode == null) return null
+        val nodes = ArrayList<AccessibilityNodeInfo>(96)
+        val elements = ArrayList<RawScreenElement>(96)
+        val tmpRect = Rect()
+        val maxNodes = 800
+        val maxDepth = 40
+        var visited = 0
+
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > maxDepth || visited >= maxNodes) return
+            visited++
+            try {
+                val nodePkg = node.packageName?.toString().orEmpty()
+                if (requiredPackageSet != null && nodePkg.isNotEmpty() && nodePkg !in requiredPackageSet) {
+                    return
+                }
+                if (!node.isVisibleToUser) return
+
+                node.getBoundsInScreen(tmpRect)
+                if (tmpRect.width() > 4 && tmpRect.height() > 4) {
+                    nodes.add(node)
+                    elements.add(
+                        RawScreenElement(
+                            bounds = UiBounds(tmpRect.left, tmpRect.top, tmpRect.right, tmpRect.bottom),
+                            text = node.text?.toString().orEmpty().trim(),
+                            contentDescription = node.contentDescription?.toString().orEmpty().trim(),
+                            viewId = node.viewIdResourceName.orEmpty().trim(),
+                            clickable = node.isClickable,
+                            className = node.className?.toString().orEmpty(),
+                            editable = node.isEditable,
+                            focused = node.isFocused,
+                            enabled = node.isEnabled
+                        )
+                    )
+                }
+
+                val count = node.childCount
+                for (i in 0 until count) {
+                    if (visited >= maxNodes) break
+                    walk(node.getChild(i), depth + 1)
+                }
+            } catch (_: Exception) {}
+        }
+
+        walk(rootNode, 0)
+        val bestIdx = UniversalSendFinder.findBestSendElementIndex(
+            elements = elements,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            preferredEntryBounds = preferredEntryBounds
+        )
+        return if (bestIdx in nodes.indices) nodes[bestIdx] else null
+    }
+
     private fun inspectWhatsAppChat(root: AccessibilityNodeInfo, screenW: Int, screenH: Int): WhatsAppChatState {
         var entryFound = false
         var entryHasText = false
         var entryBounds: WhatsAppAutoSendHelper.EntryBounds? = null
-        val candidateNodes = ArrayList<AccessibilityNodeInfo>()
-        val candidateMeta = ArrayList<WhatsAppAutoSendHelper.SendButtonCandidate>()
 
-        fun walk(node: AccessibilityNodeInfo?) {
-            if (node == null) return
-            val nodePkg = node.packageName?.toString().orEmpty()
-            if (nodePkg.isNotEmpty() && nodePkg !in WHATSAPP_PACKAGES) return
+        fun walkEntry(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || entryFound || depth > 40) return
+            try {
+                val nodePkg = node.packageName?.toString().orEmpty()
+                if (nodePkg.isNotEmpty() && nodePkg !in WHATSAPP_PACKAGES) return
 
-            val viewId = node.viewIdResourceName.orEmpty()
-            if (!entryFound && WhatsAppAutoSendHelper.isEntryViewId(viewId)) {
-                entryFound = true
-                val r = Rect()
-                node.getBoundsInScreen(r)
-                if (r.width() > 4 && r.height() > 4) {
-                    entryBounds = WhatsAppAutoSendHelper.EntryBounds(r.left, r.top, r.right, r.bottom)
-                }
-                val isShowingHint = try {
-                    node.isShowingHintText
-                } catch (_: Exception) {
-                    false
-                }
-                val hint = try {
-                    node.hintText?.toString()
-                } catch (_: Exception) {
-                    null
-                }
-                val text = try {
-                    node.text?.toString()
-                } catch (_: Exception) {
-                    null
-                }
-                entryHasText = WhatsAppAutoSendHelper.isEntryTextNonEmpty(text, hint, isShowingHint)
-            }
-
-            if (node.isVisibleToUser && node.isEnabled && !node.isEditable) {
-                val desc = node.contentDescription?.toString().orEmpty()
-                val foldedDesc = TurkishText.foldTrWords(desc)
-                val looksInteresting = WhatsAppAutoSendHelper.isExactSendViewId(viewId) ||
-                    foldedDesc == "gonder" || foldedDesc == "send"
-                if (looksInteresting) {
+                val viewId = node.viewIdResourceName.orEmpty()
+                if (WhatsAppAutoSendHelper.isEntryViewId(viewId)) {
+                    entryFound = true
                     val r = Rect()
                     node.getBoundsInScreen(r)
-                    candidateNodes.add(node)
-                    candidateMeta.add(
-                        WhatsAppAutoSendHelper.SendButtonCandidate(
-                            viewId = viewId,
-                            contentDescription = desc,
-                            className = node.className?.toString().orEmpty(),
-                            left = r.left,
-                            top = r.top,
-                            right = r.right,
-                            bottom = r.bottom,
-                            visible = node.isVisibleToUser,
-                            enabled = node.isEnabled,
-                            editable = node.isEditable
-                        )
-                    )
+                    if (r.width() > 4 && r.height() > 4) {
+                        entryBounds = WhatsAppAutoSendHelper.EntryBounds(r.left, r.top, r.right, r.bottom)
+                    }
+                    val isShowingHint = try {
+                        node.isShowingHintText
+                    } catch (_: Exception) {
+                        false
+                    }
+                    val hint = try {
+                        node.hintText?.toString()
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val text = try {
+                        node.text?.toString()
+                    } catch (_: Exception) {
+                        null
+                    }
+                    entryHasText = WhatsAppAutoSendHelper.isEntryTextNonEmpty(text, hint, isShowingHint)
+                    return
                 }
-            }
 
-            for (i in 0 until node.childCount) {
-                walk(node.getChild(i))
-            }
+                for (i in 0 until node.childCount) {
+                    walkEntry(node.getChild(i), depth + 1)
+                    if (entryFound) return
+                }
+            } catch (_: Exception) {}
         }
 
-        walk(root)
-        val bestIdx = WhatsAppAutoSendHelper.selectBestSendButtonIndex(
-            candidates = candidateMeta,
-            entryBounds = entryBounds,
-            screenWidth = screenW,
-            screenHeight = screenH
+        walkEntry(root, 0)
+        val uiEntryBounds = entryBounds?.let { UiBounds(it.left, it.top, it.right, it.bottom) }
+        val bestNode = findSendButton(
+            rootNode = root,
+            screenW = screenW,
+            screenH = screenH,
+            requiredPackageSet = WHATSAPP_PACKAGES,
+            preferredEntryBounds = uiEntryBounds
         )
-        val bestNode = if (bestIdx in candidateNodes.indices) candidateNodes[bestIdx] else null
-        val bestRect = if (bestIdx in candidateMeta.indices) {
-            val m = candidateMeta[bestIdx]
-            Rect(m.left, m.top, m.right, m.bottom)
-        } else null
+        val bestRect = bestNode?.let {
+            val r = Rect()
+            it.getBoundsInScreen(r)
+            if (r.width() > 4 && r.height() > 4) r else null
+        }
         return WhatsAppChatState(
             sendButton = bestNode,
             sendBounds = bestRect,
@@ -2144,6 +2183,15 @@ class OzayAccessibilityService : AccessibilityService() {
             hops++
         }
         return false
+    }
+
+    private fun clickNodeOrGesture(node: AccessibilityNodeInfo, screenW: Int, screenH: Int): Boolean {
+        if (performClickOnNodeOrAncestor(node, screenW, screenH)) return true
+        val rect = Rect()
+        try { node.refresh() } catch (_: Exception) {}
+        node.getBoundsInScreen(rect)
+        if (rect.width() <= 4 || rect.height() <= 4) return false
+        return dispatchTapAndWait(rect.centerX(), rect.centerY())
     }
 
     private fun dispatchTapAndWait(x: Int, y: Int, durationMs: Long = 60L): Boolean {
@@ -2734,11 +2782,21 @@ class OzayAccessibilityService : AccessibilityService() {
             if (node == null || depth > maxDepth || result.size >= maxNodes) return
             try {
                 if (!node.isVisibleToUser) return
-                val isClickable = node.isClickable && node.isEnabled
+                val isEnabled = node.isEnabled
+                val isClickable = node.isClickable && isEnabled
                 val text = node.text?.toString().orEmpty().trim()
                 val desc = node.contentDescription?.toString().orEmpty().trim()
                 val viewId = node.viewIdResourceName.orEmpty().trim()
-                if (isClickable || (includeNonClickable && (text.isNotEmpty() || desc.isNotEmpty() || viewId.isNotEmpty()))) {
+                val className = node.className?.toString().orEmpty()
+                val isImageButton = isEnabled && className.contains("ImageButton", ignoreCase = true)
+                val isIconCandidate = isEnabled &&
+                    ((UniversalSendFinder.isIconButtonClass(className) && desc.isNotEmpty()) ||
+                        UniversalSendFinder.isSendResourceId(viewId))
+                val includeNode = isClickable ||
+                    isImageButton ||
+                    isIconCandidate ||
+                    (includeNonClickable && (text.isNotEmpty() || desc.isNotEmpty() || viewId.isNotEmpty()))
+                if (includeNode) {
                     node.getBoundsInScreen(tmpRect)
                     if (tmpRect.width() > 4 && tmpRect.height() > 4) {
                         result.add(
@@ -2747,7 +2805,11 @@ class OzayAccessibilityService : AccessibilityService() {
                                 text = text,
                                 contentDescription = desc,
                                 viewId = viewId,
-                                clickable = isClickable
+                                clickable = isClickable,
+                                className = className,
+                                editable = node.isEditable,
+                                focused = node.isFocused,
+                                enabled = isEnabled
                             )
                         )
                     }
@@ -2887,26 +2949,47 @@ class OzayAccessibilityService : AccessibilityService() {
     }
 
     private fun executeHighlightElement(query: String) {
-        val dm = resources.displayMetrics
-        val elements = collectScreenElements(getActiveAppRootNode(), includeNonClickable = true)
-        val match = OpenskyScreenUtils.findBestHighlightMatch(
-            query = query,
-            candidates = elements,
-            screenWidth = dm.widthPixels,
-            screenHeight = dm.heightPixels
-        )
-        if (match == null) {
-            setStatus("⚠ Ekranda '$query' bulunamadı.", "#F59E0B")
-            return
+        val root = getActiveAppRootNode()
+        val (physW, physH) = getPhysicalScreenDimensions()
+        val sendMatchBounds: UiBounds? = if (OpenskyScreenUtils.isSendQuery(query)) {
+            findSendButton(root, physW, physH)?.let { sendNode ->
+                val r = Rect()
+                sendNode.getBoundsInScreen(r)
+                if (r.width() > 4 && r.height() > 4) {
+                    UiBounds(r.left, r.top, r.right, r.bottom)
+                } else null
+            }
+        } else null
+
+        val targetBounds: UiBounds
+        val displayLabel: String
+        if (sendMatchBounds != null) {
+            targetBounds = sendMatchBounds
+            displayLabel = "Gönder"
+        } else {
+            val dm = resources.displayMetrics
+            val elements = collectScreenElements(root, includeNonClickable = true)
+            val match = OpenskyScreenUtils.findBestHighlightMatch(
+                query = query,
+                candidates = elements,
+                screenWidth = dm.widthPixels,
+                screenHeight = dm.heightPixels
+            )
+            if (match == null) {
+                setStatus("⚠ Ekranda '$query' bulunamadı.", "#F59E0B")
+                return
+            }
+            targetBounds = match.element.bounds
+            displayLabel = match.label.ifBlank { query }
         }
-        val displayLabel = match.label.ifBlank { query }
+
         mainHandler.post {
             highlightAutoHideRunnable?.let { mainHandler.removeCallbacks(it) }
             val view = ensureScreenGuideWindow() ?: run {
                 setStatus("⚠ İşaretleme katmanı açılamadı.", "#F59E0B")
                 return@post
             }
-            view.showHighlight(match.element.bounds, displayLabel)
+            view.showHighlight(targetBounds, displayLabel)
             view.visibility = View.VISIBLE
             val hideRunnable = Runnable {
                 highlightAutoHideRunnable = null
@@ -3012,6 +3095,21 @@ class OzayAccessibilityService : AccessibilityService() {
             }
             is LocalCommand.HighlightTarget -> {
                 executeHighlightElement(cmd.query)
+                true
+            }
+            LocalCommand.PressSend -> {
+                hideScreenGuideOverlay(clearNumbers = true)
+                val (screenW, screenH) = getPhysicalScreenDimensions()
+                val sendNode = findSendButton(getActiveAppRootNode(), screenW, screenH)
+                if (sendNode == null) {
+                    setStatus("⚠ Ekranda Gönder butonu bulunamadı.", "#F59E0B")
+                } else {
+                    val clicked = clickNodeOrGesture(sendNode, screenW, screenH)
+                    setStatus(
+                        if (clicked) "✓ Gönder butonuna basıldı" else "⚠ Gönder butonuna basılamadı.",
+                        if (clicked) "#34D399" else "#F59E0B"
+                    )
+                }
                 true
             }
             is LocalCommand.OpenApp -> {
