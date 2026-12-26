@@ -28,7 +28,8 @@ data class OzaySnapshot(
     val homeworks: List<String> = emptyList(),
     val sched: String = "",
     val cfgModel: String = "",
-    val updatedAtMs: Long = 0L
+    val updatedAtMs: Long = 0L,
+    val schedProfile: String = "default"
 ) {
     fun toRawContacts(): List<ContactMatcher.RawContact> {
         if (contacts.isEmpty()) return emptyList()
@@ -150,6 +151,7 @@ object OzayContextParser {
         val todos = parseTextItems(unwrapJsonValue(root.opt("todos")))
         val homeworks = parseTextItems(unwrapJsonValue(root.opt("homeworks")))
         val sched = parseSchedule(unwrapJsonValue(root.opt("sched")))
+        val schedProfile = unwrapStringValue(root.opt("schedProfile")).ifBlank { "default" }
         // Only read cfg.model; never store or emit cfg.key or any API credential.
         val cfgObj = unwrapJsonValue(root.opt("cfg")) as? JSONObject
         val cfgModel = cfgObj?.optSafeString("model").orEmpty()
@@ -163,7 +165,8 @@ object OzayContextParser {
             homeworks = homeworks,
             sched = sched,
             cfgModel = cfgModel,
-            updatedAtMs = nowMs
+            updatedAtMs = nowMs,
+            schedProfile = schedProfile
         )
     }
 
@@ -912,6 +915,21 @@ object OzayContextStore {
             .putLong(KEY_UPDATED_AT, nowMs)
             .apply()
         return OzayContextParser.parseSnapshot(rawJson, nowMs)
+    }
+
+    fun mergeAndSaveRawJson(
+        ctx: Context,
+        incomingJson: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): OzaySnapshot {
+        val sp = prefs(ctx)
+        val existing = sp.getString(KEY_RAW_JSON, "").orEmpty()
+        val merged = OzayWidgetDataParser.mergeRawContextJson(existing, incomingJson)
+        sp.edit()
+            .putString(KEY_RAW_JSON, merged)
+            .putLong(KEY_UPDATED_AT, nowMs)
+            .apply()
+        return OzayContextParser.parseSnapshot(merged, nowMs)
     }
 
     fun loadRawJson(ctx: Context): String =
