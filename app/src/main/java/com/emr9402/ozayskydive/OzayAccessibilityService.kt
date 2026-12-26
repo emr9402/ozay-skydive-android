@@ -23,6 +23,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.MediaStore
@@ -37,6 +40,7 @@ import android.text.TextUtils
 import android.text.method.ScrollingMovementMethod
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -149,6 +153,15 @@ class OzayAccessibilityService : AccessibilityService() {
     private var overlayView: View? = null
     private var overlayParams: WindowManager.LayoutParams? = null
     private var orbView: View? = null
+    private var orbCircleView: FrameLayout? = null
+    private var orbCloseBtn: View? = null
+    private var dismissTargetWindow: FrameLayout? = null
+    private var dismissCircleView: FrameLayout? = null
+    private var dismissTargetVisible: Boolean = false
+    private var dismissHoverActive: Boolean = false
+    private var dismissAnimToken: Int = 0
+    private val orbLocBuf = IntArray(2)
+    private val dismissLocBuf = IntArray(2)
     private var pillContainer: LinearLayout? = null
     private var confirmContainer: LinearLayout? = null
     private var statusDot: View? = null
@@ -201,6 +214,10 @@ class OzayAccessibilityService : AccessibilityService() {
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
     ).toInt()
 
+    private fun dpF(v: Float): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics
+    ).roundToInt().coerceAtLeast(1)
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -249,10 +266,13 @@ class OzayAccessibilityService : AccessibilityService() {
         mainHandler.post {
             val v = overlayView ?: return@post
             if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                hideDismissTarget(immediate = true)
+                orbCloseBtn?.alpha = 1f
                 snapAnimator?.cancel()
                 snapAnimator = null
                 v.visibility = View.GONE
             } else if (newConfig.orientation == Configuration.ORIENTATION_PORTRAIT && overlayWantedByUser) {
+                dismissTargetWindow?.visibility = View.GONE
                 v.visibility = View.VISIBLE
                 clampOverlayPosition(pillContainer?.visibility == View.VISIBLE, animate = false)
             }
@@ -329,6 +349,7 @@ class OzayAccessibilityService : AccessibilityService() {
         overlayWantedByUser = true
         val dm = resources.displayMetrics
         val orbPx = dp(OrbLayoutHelper.ORB_SIZE_DP.toInt())
+        val orbWrapperPx = dp(OrbLayoutHelper.ORB_WRAPPER_SIZE_DP.toInt())
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -338,13 +359,15 @@ class OzayAccessibilityService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dm.widthPixels - orbPx - dp(OrbLayoutHelper.ORB_EDGE_MARGIN_DP.toInt())
+            x = dm.widthPixels - orbWrapperPx - dp(OrbLayoutHelper.ORB_EDGE_MARGIN_DP.toInt())
             y = (dm.heightPixels * 0.28f).toInt()
         }
         overlayParams = params
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
             visibility = if (OrbLayoutHelper.shouldShowOrbForOrientation(isLandscape, overlayWantedByUser)) {
                 View.VISIBLE
             } else {
@@ -352,7 +375,13 @@ class OzayAccessibilityService : AccessibilityService() {
             }
         }
 
-        val orb = FrameLayout(this).apply {
+        val orbWrapper = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(orbWrapperPx, orbWrapperPx)
+            clipChildren = false
+            clipToPadding = false
+        }
+
+        val orbCircle = FrameLayout(this).apply {
             elevation = dp(10).toFloat()
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
@@ -361,7 +390,10 @@ class OzayAccessibilityService : AccessibilityService() {
                 shape = GradientDrawable.OVAL
                 setStroke(dp(2), Color.parseColor("#AAFFFFFF"))
             }
-            layoutParams = LinearLayout.LayoutParams(orbPx, orbPx)
+            layoutParams = FrameLayout.LayoutParams(orbPx, orbPx, Gravity.BOTTOM or Gravity.START).apply {
+                marginStart = dp(4)
+                bottomMargin = dp(4)
+            }
             addView(ImageView(this@OzayAccessibilityService).apply {
                 setImageResource(R.drawable.ic_skydive_star)
                 scaleType = ImageView.ScaleType.FIT_CENTER
@@ -370,7 +402,37 @@ class OzayAccessibilityService : AccessibilityService() {
                 layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
             })
         }
-        orbView = orb
+
+        val badgePx = dp(OrbLayoutHelper.ORB_CLOSE_BADGE_SIZE_DP.toInt())
+        val closeBtn = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(badgePx, badgePx, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(1)
+                marginEnd = dp(1)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#EE111827"))
+                setStroke(dp(1), Color.parseColor("#B3F8FAFC"))
+            }
+            elevation = dp(12).toFloat()
+            isClickable = true
+            isFocusable = false
+            contentDescription = "Yüzen Skydive tuşunu kapat"
+            addView(ImageView(this@OzayAccessibilityService).apply {
+                setImageResource(R.drawable.ic_orb_close)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(0, 0, 0, 0)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                layoutParams = FrameLayout.LayoutParams(dp(11), dp(11), Gravity.CENTER)
+            })
+            setOnClickListener { hideOverlay() }
+        }
+
+        orbWrapper.addView(orbCircle)
+        orbWrapper.addView(closeBtn)
+        orbView = orbWrapper
+        orbCircleView = orbCircle
+        orbCloseBtn = closeBtn
 
         val pill = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -539,16 +601,17 @@ class OzayAccessibilityService : AccessibilityService() {
         pill.addView(btnRow)
         pill.addView(inRow)
 
-        root.addView(orb)
+        root.addView(orbWrapper)
         root.addView(pill)
 
-        attachDragAndTap(orb, root, params) {
+        attachDragAndTap(orbCircle, root, params) {
             expandPill(true)
             startVoiceCommand()
         }
         attachDragOnly(headerRow, root, params)
         attachDragOrScrollOnStatus(status, root, params)
 
+        createDismissTargetWindow()
         wm?.addView(root, params)
         overlayView = root
     }
@@ -613,6 +676,233 @@ class OzayAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun buildDismissCircleBackground(active: Boolean): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            if (active) {
+                setColor(Color.parseColor("#E6DC2626"))
+                setStroke(dpF(1.5f), Color.parseColor("#FFFCA5A5"))
+            } else {
+                setColor(Color.parseColor("#CC1E293B"))
+                setStroke(dpF(1.5f), Color.parseColor("#99F87171"))
+            }
+        }
+
+    private fun removeDismissTargetWindow() {
+        dismissTargetWindow?.let { target ->
+            target.animate().cancel()
+            try { wm?.removeView(target) } catch (_: Exception) {}
+        }
+        dismissTargetWindow = null
+        dismissCircleView = null
+        dismissTargetVisible = false
+        dismissHoverActive = false
+    }
+
+    private fun createDismissTargetWindow() {
+        removeDismissTargetWindow()
+        val dismissWrapperPx = dp(OrbDismissHelper.DISMISS_WRAPPER_SIZE_DP.toInt())
+        val circlePx = dp(OrbDismissHelper.DISMISS_TARGET_SIZE_DP.toInt())
+        val wrapper = FrameLayout(this).apply {
+            visibility = View.GONE
+            alpha = 0f
+            translationY = dp(24).toFloat()
+            clipChildren = false
+            clipToPadding = false
+        }
+        val circle = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(circlePx, circlePx, Gravity.CENTER)
+            background = buildDismissCircleBackground(active = false)
+            elevation = dp(8).toFloat()
+            addView(ImageView(this@OzayAccessibilityService).apply {
+                setImageResource(R.drawable.ic_orb_close)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(0, 0, 0, 0)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+            })
+        }
+        wrapper.addView(circle)
+
+        val targetParams = WindowManager.LayoutParams(
+            dismissWrapperPx,
+            dismissWrapperPx,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = (dp(OrbDismissHelper.DISMISS_BOTTOM_MARGIN_DP.toInt()) - (dismissWrapperPx - circlePx) / 2)
+                .coerceAtLeast(0)
+        }
+        try {
+            wm?.addView(wrapper, targetParams)
+            dismissTargetWindow = wrapper
+            dismissCircleView = circle
+        } catch (_: Exception) {
+            dismissTargetWindow = null
+            dismissCircleView = null
+        }
+    }
+
+    private fun showDismissTarget() {
+        val target = dismissTargetWindow ?: return
+        if (dismissTargetVisible) return
+        dismissTargetVisible = true
+        dismissHoverActive = false
+        val token = ++dismissAnimToken
+        target.animate().cancel()
+        if (target.visibility != View.VISIBLE) {
+            target.alpha = 0f
+            target.translationY = dp(24).toFloat()
+            target.visibility = View.VISIBLE
+        }
+        val circle = dismissCircleView
+        circle?.animate()?.cancel()
+        circle?.scaleX = 1f
+        circle?.scaleY = 1f
+        updateDismissTargetHoverUi(active = false)
+        target.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(150L)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                if (dismissAnimToken == token) {
+                    target.alpha = 1f
+                    target.translationY = 0f
+                }
+            }
+            .start()
+    }
+
+    private fun hideDismissTarget(immediate: Boolean = false) {
+        dismissTargetVisible = false
+        dismissHoverActive = false
+        val token = ++dismissAnimToken
+        val target = dismissTargetWindow
+        val circle = dismissCircleView
+        circle?.animate()?.cancel()
+        circle?.scaleX = 1f
+        circle?.scaleY = 1f
+        (circle?.background as? GradientDrawable)?.let { bg ->
+            bg.setColor(Color.parseColor("#CC1E293B"))
+            bg.setStroke(dpF(1.5f), Color.parseColor("#99F87171"))
+        }
+        if (target == null) return
+        target.animate().cancel()
+        if (immediate || target.visibility != View.VISIBLE) {
+            target.alpha = 0f
+            target.translationY = dp(24).toFloat()
+            target.visibility = View.GONE
+            return
+        }
+        target.animate()
+            .alpha(0f)
+            .translationY(dp(24).toFloat())
+            .setDuration(130L)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                if (dismissAnimToken == token && !dismissTargetVisible) {
+                    target.visibility = View.GONE
+                }
+            }
+            .start()
+    }
+
+    private fun updateDismissTargetHoverUi(active: Boolean) {
+        val circle = dismissCircleView ?: return
+        val targetScale = if (active) OrbDismissHelper.DISMISS_ACTIVE_SCALE else 1f
+        circle.animate().cancel()
+        circle.animate()
+            .scaleX(targetScale)
+            .scaleY(targetScale)
+            .setDuration(120L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+        val bg = circle.background as? GradientDrawable
+        if (bg != null) {
+            if (active) {
+                bg.setColor(Color.parseColor("#E6DC2626"))
+                bg.setStroke(dpF(1.5f), Color.parseColor("#FFFCA5A5"))
+            } else {
+                bg.setColor(Color.parseColor("#CC1E293B"))
+                bg.setStroke(dpF(1.5f), Color.parseColor("#99F87171"))
+            }
+        } else {
+            circle.background = buildDismissCircleBackground(active)
+        }
+    }
+
+    private fun triggerShortDismissHaptic() {
+        var vibrated = false
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (getSystemService(VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (vibrator != null && vibrator.hasVibrator()) {
+                vibrator.vibrate(
+                    VibrationEffect.createOneShot(
+                        OrbDismissHelper.DISMISS_HAPTIC_MS,
+                        VibrationEffect.DEFAULT_AMPLITUDE
+                    )
+                )
+                vibrated = true
+            }
+        } catch (_: Exception) {
+            vibrated = false
+        }
+        if (!vibrated) {
+            try {
+                overlayView?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun isOrbInDismissZone(params: WindowManager.LayoutParams): Boolean {
+        val dm = resources.displayMetrics
+        val orbCircle = orbCircleView
+        val dismissCircle = dismissCircleView
+        val dismissWrapper = dismissTargetWindow
+        if (orbCircle != null &&
+            dismissCircle != null &&
+            dismissWrapper != null &&
+            dismissWrapper.visibility == View.VISIBLE &&
+            orbCircle.width > 0 &&
+            orbCircle.height > 0 &&
+            dismissCircle.width > 0 &&
+            dismissCircle.height > 0
+        ) {
+            orbCircle.getLocationOnScreen(orbLocBuf)
+            dismissCircle.getLocationOnScreen(dismissLocBuf)
+            val orbCenterX = orbLocBuf[0] + (orbCircle.width * orbCircle.scaleX) / 2f
+            val orbCenterY = orbLocBuf[1] + (orbCircle.height * orbCircle.scaleY) / 2f
+            val targetCenterX = dismissLocBuf[0] + (dismissCircle.width * dismissCircle.scaleX) / 2f
+            val targetCenterY = dismissLocBuf[1] + (dismissCircle.height * dismissCircle.scaleY) / 2f -
+                dismissWrapper.translationY
+            return OrbDismissHelper.isWithinDismissRadius(
+                orbCenterX,
+                orbCenterY,
+                targetCenterX,
+                targetCenterY,
+                dm.density
+            )
+        }
+        return OrbDismissHelper.isInDismissZoneForWindow(
+            params.x,
+            params.y,
+            dp(OrbLayoutHelper.ORB_WRAPPER_SIZE_DP.toInt()),
+            dm.widthPixels,
+            dm.heightPixels,
+            dm.density
+        )
+    }
+
     private fun clampOverlayPosition(expanded: Boolean, animate: Boolean = false) {
         val p = overlayParams ?: return
         val v = overlayView ?: return
@@ -628,8 +918,8 @@ class OzayAccessibilityService : AccessibilityService() {
                 wm?.updateViewLayout(v, p)
             } catch (_: Exception) {}
         } else {
-            val orbPx = dp(OrbLayoutHelper.ORB_SIZE_DP.toInt())
-            val targetX = OrbLayoutHelper.computeSmartSnapX(p.x, orbPx, dm.widthPixels, resources.displayMetrics.density)
+            val orbWrapperPx = dp(OrbLayoutHelper.ORB_WRAPPER_SIZE_DP.toInt())
+            val targetX = OrbLayoutHelper.computeSmartSnapX(p.x, orbWrapperPx, dm.widthPixels, resources.displayMetrics.density)
             val minTopY = dp(OrbLayoutHelper.ORB_MIN_TOP_MARGIN_DP.toInt())
             val maxY = (dm.heightPixels - dp(OrbLayoutHelper.ORB_BOTTOM_RESERVE_DP.toInt())).coerceAtLeast(minTopY)
             val targetY = p.y.coerceIn(minTopY, maxY)
@@ -661,13 +951,14 @@ class OzayAccessibilityService : AccessibilityService() {
     }
 
     private fun attachDragAndTap(handle: View, root: View, params: WindowManager.LayoutParams, onTap: () -> Unit) {
+        val dragSlopPx = dp(OrbDismissHelper.DRAG_SLOP_DP.toInt()).coerceAtLeast(10)
         var downX = 0f
         var downY = 0f
         var startX = 0
         var startY = 0
         var moved = false
         handle.setOnTouchListener { _, ev ->
-            when (ev.action) {
+            when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     snapAnimator?.cancel()
                     snapAnimator = null
@@ -679,21 +970,42 @@ class OzayAccessibilityService : AccessibilityService() {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (ev.rawX - downX).toInt()
                     val dy = (ev.rawY - downY).toInt()
-                    if (abs(dx) > 10 || abs(dy) > 10) moved = true
+                    if (!moved && (abs(dx) > dragSlopPx || abs(dy) > dragSlopPx)) {
+                        moved = true
+                        orbCloseBtn?.alpha = 0f
+                        showDismissTarget()
+                    }
                     params.x = startX + dx
                     params.y = startY + dy
                     try { wm?.updateViewLayout(root, params) } catch (_: Exception) {}
+                    if (moved) {
+                        val inZone = isOrbInDismissZone(params)
+                        if (inZone != dismissHoverActive) {
+                            dismissHoverActive = inZone
+                            updateDismissTargetHoverUi(inZone)
+                            if (inZone) {
+                                triggerShortDismissHaptic()
+                            }
+                        }
+                    }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    orbCloseBtn?.alpha = 1f
+                    val shouldDismiss = moved && (dismissHoverActive || isOrbInDismissZone(params))
+                    hideDismissTarget(immediate = shouldDismiss)
                     if (!moved) {
                         onTap()
+                    } else if (shouldDismiss) {
+                        hideOverlay()
                     } else {
                         clampOverlayPosition(expanded = false, animate = true)
                     }
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
+                    orbCloseBtn?.alpha = 1f
+                    hideDismissTarget(immediate = true)
                     snapAnimator?.cancel()
                     snapAnimator = null
                     clampOverlayPosition(expanded = false, animate = moved)
@@ -758,6 +1070,8 @@ class OzayAccessibilityService : AccessibilityService() {
 
     private fun expandPill(expand: Boolean) {
         mainHandler.post {
+            hideDismissTarget(immediate = true)
+            orbCloseBtn?.alpha = 1f
             isExpanded = expand
             orbView?.visibility = if (expand) View.GONE else View.VISIBLE
             pillContainer?.visibility = if (expand) View.VISIBLE else View.GONE
@@ -1324,6 +1638,8 @@ class OzayAccessibilityService : AccessibilityService() {
         overlayWantedByUser = false
         snapAnimator?.cancel()
         snapAnimator = null
+        hideDismissTarget(immediate = true)
+        removeDismissTargetWindow()
         cancelPendingConfirm()
         clearAnnotations()
         removeAnnotationOverlay()
@@ -1333,6 +1649,8 @@ class OzayAccessibilityService : AccessibilityService() {
         overlayView = null
         overlayParams = null
         orbView = null
+        orbCircleView = null
+        orbCloseBtn = null
         pillContainer = null
         confirmContainer = null
         statusDot = null

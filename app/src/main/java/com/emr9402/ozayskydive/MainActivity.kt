@@ -50,7 +50,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etKey: EditText
     private lateinit var etQuickCmd: EditText
     private lateinit var btnToggleBubble: TextView
-    private lateinit var chipDot: View
     private lateinit var badgeKey: TextView
     private lateinit var badgeMic: TextView
     private lateinit var badgeOverlay: TextView
@@ -102,17 +101,7 @@ class MainActivity : AppCompatActivity() {
             cornerRadius = dp(radiusDp).toFloat()
         }
 
-    private fun makeGlassChip(): GradientDrawable =
-        GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.parseColor("#E6141B2D"), Color.parseColor("#E61E1938"))
-        ).apply {
-            cornerRadius = dp(999).toFloat()
-            setStroke(dp(1), Color.parseColor("#888AD8FF"))
-        }
-
     private fun applyModernTheme() {
-        findViewById<View>(R.id.btnOpenSkydive).background = makeGlassChip()
         findViewById<View>(R.id.btnCloseSkydive).background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(Color.parseColor("#FF1A2234"))
@@ -159,7 +148,6 @@ class MainActivity : AppCompatActivity() {
         etKey = findViewById(R.id.etKey)
         etQuickCmd = findViewById(R.id.etQuickCmd)
         btnToggleBubble = findViewById(R.id.btnToggleBubble)
-        chipDot = findViewById(R.id.chipDot)
         badgeKey = findViewById(R.id.badgeKey)
         badgeMic = findViewById(R.id.badgeMic)
         badgeOverlay = findViewById(R.id.badgeOverlay)
@@ -348,9 +336,15 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onPageCommitVisible(view: WebView, url: String) {
+                super.onPageCommitVisible(view, url)
+                view.evaluateJavascript(OZAY_UI_CLEANUP_JS, null)
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
                 webPageLoaded = true
+                webView.evaluateJavascript(OZAY_UI_CLEANUP_JS, null)
                 webView.evaluateJavascript(OZAY_WIDGET_HOOK_JS, null)
                 syncOzayFromWebView()
                 if (pendingFocusChatInput) {
@@ -488,6 +482,25 @@ class MainActivity : AppCompatActivity() {
         return touchRect.contains(rawX.toInt(), rawY.toInt())
     }
 
+    private fun openOzaySideMenu() {
+        if (isFinishing || isDestroyed || !webPageLoaded) return
+        webView.evaluateJavascript(OPEN_OZAY_MENU_JS, null)
+    }
+
+    private fun handleLeftSwipeOnMain() {
+        if (isFinishing || isDestroyed) return
+        if (!webPageLoaded) {
+            openSkydivePanelSmooth()
+            return
+        }
+        webView.evaluateJavascript(LEFT_SWIPE_MAIN_JS) { raw ->
+            if (isFinishing || isDestroyed) return@evaluateJavascript
+            if (raw == null || raw == "null" || raw.contains("open_skydive")) {
+                openSkydivePanelSmooth()
+            }
+        }
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -507,31 +520,53 @@ class MainActivity : AppCompatActivity() {
                     swipeTracking = false
                     val density = resources.displayMetrics.density
                     val screenWidth = resources.displayMetrics.widthPixels.toFloat()
-                    val shouldOpen = !swipeFromPanel && UiGestureMath.isPanelOpenSwipe(
-                        startX = swipeDownX,
-                        endX = ev.rawX,
-                        startY = swipeDownY,
-                        endY = ev.rawY,
-                        screenWidthPx = screenWidth,
-                        density = density
-                    )
-                    val shouldClose = swipeFromPanel && !swipeStartedInInput && UiGestureMath.isPanelCloseSwipe(
-                        startX = swipeDownX,
-                        endX = ev.rawX,
-                        startY = swipeDownY,
-                        endY = ev.rawY,
-                        density = density
-                    )
-                    if (shouldOpen || shouldClose) {
-                        val cancelEv = MotionEvent.obtain(ev)
-                        try {
-                            cancelEv.action = MotionEvent.ACTION_CANCEL
-                            super.dispatchTouchEvent(cancelEv)
-                        } finally {
-                            cancelEv.recycle()
+                    if (!swipeFromPanel) {
+                        val shouldOpenOzayMenu = UiGestureMath.isOzayMenuOpenSwipe(
+                            startX = swipeDownX,
+                            endX = ev.rawX,
+                            startY = swipeDownY,
+                            endY = ev.rawY,
+                            screenWidthPx = screenWidth,
+                            density = density
+                        )
+                        val shouldOpenSkydive = UiGestureMath.isPanelOpenSwipe(
+                            startX = swipeDownX,
+                            endX = ev.rawX,
+                            startY = swipeDownY,
+                            endY = ev.rawY,
+                            screenWidthPx = screenWidth,
+                            density = density
+                        )
+                        if (shouldOpenOzayMenu || shouldOpenSkydive) {
+                            val cancelEv = MotionEvent.obtain(ev)
+                            try {
+                                cancelEv.action = MotionEvent.ACTION_CANCEL
+                                super.dispatchTouchEvent(cancelEv)
+                            } finally {
+                                cancelEv.recycle()
+                            }
+                            if (shouldOpenOzayMenu) openOzaySideMenu() else handleLeftSwipeOnMain()
+                            return true
                         }
-                        if (shouldOpen) openSkydivePanelSmooth() else closeSkydivePanelSmooth()
-                        return true
+                    } else if (!swipeStartedInInput) {
+                        val shouldClosePanel = UiGestureMath.isPanelCloseSwipe(
+                            startX = swipeDownX,
+                            endX = ev.rawX,
+                            startY = swipeDownY,
+                            endY = ev.rawY,
+                            density = density
+                        )
+                        if (shouldClosePanel) {
+                            val cancelEv = MotionEvent.obtain(ev)
+                            try {
+                                cancelEv.action = MotionEvent.ACTION_CANCEL
+                                super.dispatchTouchEvent(cancelEv)
+                            } finally {
+                                cancelEv.recycle()
+                            }
+                            closeSkydivePanelSmooth()
+                            return true
+                        }
                     }
                 }
             }
@@ -547,7 +582,7 @@ class MainActivity : AppCompatActivity() {
         val panelWidth = skydivePanel.width.takeIf { it > 0 }?.toFloat()
             ?: resources.displayMetrics.widthPixels.toFloat()
         if (skydivePanel.visibility != View.VISIBLE) {
-            skydivePanel.translationX = -panelWidth * 0.28f
+            skydivePanel.translationX = panelWidth * 0.28f
             skydivePanel.alpha = 0f
             skydivePanel.visibility = View.VISIBLE
         }
@@ -575,7 +610,7 @@ class MainActivity : AppCompatActivity() {
         val panelWidth = skydivePanel.width.takeIf { it > 0 }?.toFloat()
             ?: resources.displayMetrics.widthPixels.toFloat()
         skydivePanel.animate()
-            .translationX(-panelWidth * 0.28f)
+            .translationX(panelWidth * 0.28f)
             .alpha(0f)
             .setDuration(200L)
             .setInterpolator(AccelerateInterpolator())
@@ -589,10 +624,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupSkydivePanel() {
-        findViewById<View>(R.id.btnOpenSkydive).setOnClickListener {
-            openSkydivePanelSmooth()
-        }
-
         findViewById<View>(R.id.btnCloseSkydive).setOnClickListener {
             closeSkydivePanelSmooth()
         }
@@ -767,12 +798,7 @@ class MainActivity : AppCompatActivity() {
         val allPerms = hasMic && hasCam && hasContacts && hasCall
         val hasOverlay = Settings.canDrawOverlays(this)
         val hasAcc = OzayAccessibilityService.instance != null
-        val ready = hasKey && allPerms && hasOverlay && hasAcc
 
-        chipDot.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(Color.parseColor(if (ready) "#34D399" else "#FBBF24"))
-        }
         setBadge(badgeKey, hasKey, "Hazır ✓", "Giriş Yap")
         val missingText = when {
             !hasMic -> "Mikrofon Eksik"
@@ -938,6 +964,83 @@ class MainActivity : AppCompatActivity() {
                     "if(typeof el.focus==='function'){el.focus();}" +
                     "return true;" +
                 "}catch(_e){return false;}" +
+            "})()"
+
+        private const val OZAY_UI_CLEANUP_JS =
+            "(function(){" +
+                "try{" +
+                    "if(typeof document==='undefined')return;" +
+                    "var styleId='ozay-android-ui-cleanup';" +
+                    "if(!document.getElementById(styleId)){" +
+                        "var st=document.createElement('style');" +
+                        "st.id=styleId;" +
+                        "st.textContent='#top-cloud-btn,#top-cloud-btn.show,#cloud-pop,#cloud-pop.open{display:none!important;visibility:hidden!important;pointer-events:none!important;}';" +
+                        "var host=document.head||document.documentElement;" +
+                        "if(host)host.appendChild(st);" +
+                    "}" +
+                    "var cp=document.getElementById('cloud-pop');" +
+                    "if(cp&&cp.classList){cp.classList.remove('open');}" +
+                    "if(!window.__ozayAndroidSwipeGuardInstalled){" +
+                        "window.__ozaySwipeBlocked=false;" +
+                        "document.addEventListener('touchstart',function(e){" +
+                            "try{" +
+                                "var t=e&&e.target;" +
+                                "if(t&&t.nodeType!==1&&t.parentElement){t=t.parentElement;}" +
+                                "window.__ozaySwipeBlocked=!!(t&&t.closest&&t.closest('.sw-strip,.chips,.mtbl-wrap,input,textarea,select'));" +
+                            "}catch(_e){window.__ozaySwipeBlocked=false;}" +
+                        "},{passive:true,capture:true});" +
+                        "window.__ozayAndroidSwipeGuardInstalled=true;" +
+                    "}" +
+                "}catch(_e){}" +
+            "})()"
+
+        private const val OPEN_OZAY_MENU_JS =
+            "(function(){" +
+                "try{" +
+                    "if(window.__ozaySwipeBlocked||(typeof vmodeOpen!=='undefined'&&vmodeOpen))return 'blocked';" +
+                    "var dr=document.getElementById('drawer');" +
+                    "if(dr&&dr.classList&&dr.classList.contains('open'))return 'noop';" +
+                    "if(typeof dw==='function'){" +
+                        "dw(1);" +
+                        "if(typeof pushBackGuard==='function'){try{pushBackGuard(1);}catch(_e){}}" +
+                        "return 'opened';" +
+                    "}" +
+                    "var sc=document.getElementById('scrim');" +
+                    "if(dr&&dr.classList){" +
+                        "dr.classList.add('open');" +
+                        "if(sc&&sc.classList)sc.classList.add('open');" +
+                        "return 'opened';" +
+                    "}" +
+                    "var mn=document.getElementById('menu');" +
+                    "if(mn&&typeof mn.click==='function'){" +
+                        "mn.click();" +
+                        "return 'opened';" +
+                    "}" +
+                    "return 'noop';" +
+                "}catch(_e){return 'noop';}" +
+            "})()"
+
+        private const val LEFT_SWIPE_MAIN_JS =
+            "(function(){" +
+                "try{" +
+                    "var dr=document.getElementById('drawer');" +
+                    "if(dr&&dr.classList&&dr.classList.contains('open')){" +
+                        "if(typeof dw==='function'){" +
+                            "try{dw(0);}catch(_e){" +
+                                "dr.classList.remove('open');" +
+                                "var scFallback=document.getElementById('scrim');" +
+                                "if(scFallback&&scFallback.classList)scFallback.classList.remove('open');" +
+                            "}" +
+                        "}else{" +
+                            "dr.classList.remove('open');" +
+                            "var sc=document.getElementById('scrim');" +
+                            "if(sc&&sc.classList)sc.classList.remove('open');" +
+                        "}" +
+                        "return 'closed_drawer';" +
+                    "}" +
+                    "if(window.__ozaySwipeBlocked||(typeof vmodeOpen!=='undefined'&&vmodeOpen))return 'blocked';" +
+                    "return 'open_skydive';" +
+                "}catch(_e){return 'open_skydive';}" +
             "})()"
     }
 }

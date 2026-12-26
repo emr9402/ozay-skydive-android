@@ -2666,10 +2666,10 @@ object WhatsAppAutoSendHelper {
 
 object UiGestureMath {
     const val PANEL_SWIPE_EDGE_MARGIN_DP = 28f
-    const val PANEL_SWIPE_MIN_DISTANCE_DP = 110f
-    const val PANEL_SWIPE_MIN_RATIO = 1.8f
+    const val PANEL_SWIPE_MIN_DISTANCE_DP = 90f
+    const val PANEL_SWIPE_MIN_RATIO = 1.5f
 
-    fun isPanelOpenSwipe(
+    fun isMainSwipeRight(
         startX: Float,
         endX: Float,
         startY: Float,
@@ -2684,9 +2684,46 @@ object UiGestureMath {
         val dy = endY - startY
         return startX >= edgePx &&
             startX <= screenWidthPx - edgePx &&
-            dx > minDistPx &&
-            abs(dx) > abs(dy) * PANEL_SWIPE_MIN_RATIO
+            dx >= minDistPx &&
+            abs(dx) >= abs(dy) * PANEL_SWIPE_MIN_RATIO
     }
+
+    fun isMainSwipeLeft(
+        startX: Float,
+        endX: Float,
+        startY: Float,
+        endY: Float,
+        screenWidthPx: Float,
+        density: Float
+    ): Boolean {
+        val safeDensity = density.coerceAtLeast(0.5f)
+        val edgePx = PANEL_SWIPE_EDGE_MARGIN_DP * safeDensity
+        val minDistPx = PANEL_SWIPE_MIN_DISTANCE_DP * safeDensity
+        val dx = endX - startX
+        val dy = endY - startY
+        return startX >= edgePx &&
+            startX <= screenWidthPx - edgePx &&
+            dx <= -minDistPx &&
+            abs(dx) >= abs(dy) * PANEL_SWIPE_MIN_RATIO
+    }
+
+    fun isOzayMenuOpenSwipe(
+        startX: Float,
+        endX: Float,
+        startY: Float,
+        endY: Float,
+        screenWidthPx: Float,
+        density: Float
+    ): Boolean = isMainSwipeRight(startX, endX, startY, endY, screenWidthPx, density)
+
+    fun isPanelOpenSwipe(
+        startX: Float,
+        endX: Float,
+        startY: Float,
+        endY: Float,
+        screenWidthPx: Float,
+        density: Float
+    ): Boolean = isMainSwipeLeft(startX, endX, startY, endY, screenWidthPx, density)
 
     fun isPanelCloseSwipe(
         startX: Float,
@@ -2699,7 +2736,7 @@ object UiGestureMath {
         val minDistPx = PANEL_SWIPE_MIN_DISTANCE_DP * safeDensity
         val dx = endX - startX
         val dy = endY - startY
-        return dx < -minDistPx && abs(dx) > abs(dy) * PANEL_SWIPE_MIN_RATIO
+        return dx >= minDistPx && abs(dx) >= abs(dy) * PANEL_SWIPE_MIN_RATIO
     }
 }
 
@@ -2709,6 +2746,8 @@ object OrbLayoutHelper {
     const val ORB_EDGE_MARGIN_DP = 10f
     const val ORB_MIN_TOP_MARGIN_DP = 40f
     const val ORB_BOTTOM_RESERVE_DP = 120f
+    const val ORB_CLOSE_BADGE_SIZE_DP = 20f
+    const val ORB_WRAPPER_SIZE_DP = 58f
 
     fun computeSmartSnapX(
         dropX: Int,
@@ -2731,4 +2770,66 @@ object OrbLayoutHelper {
 
     fun shouldShowOrbForOrientation(isLandscape: Boolean, overlayWantedByUser: Boolean): Boolean =
         !isLandscape && overlayWantedByUser
+}
+
+object OrbDismissHelper {
+    const val DISMISS_TARGET_SIZE_DP = 56f
+    const val DISMISS_WRAPPER_SIZE_DP = 84f
+    const val DISMISS_BOTTOM_MARGIN_DP = 44f
+    const val DISMISS_PROXIMITY_RADIUS_DP = 76f
+    const val DISMISS_ACTIVE_SCALE = 1.18f
+    const val DISMISS_HAPTIC_MS = 28L
+    const val DRAG_SLOP_DP = 8f
+
+    fun computeDismissTargetCenter(
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        density: Float
+    ): Pair<Float, Float> {
+        val cx = screenWidthPx / 2f
+        val cy = screenHeightPx - (DISMISS_BOTTOM_MARGIN_DP + DISMISS_TARGET_SIZE_DP / 2f) * density.coerceAtLeast(0.5f)
+        return cx to cy
+    }
+
+    fun computeOrbCenter(
+        windowX: Int,
+        windowY: Int,
+        orbWrapperSizePx: Int
+    ): Pair<Float, Float> = (windowX + orbWrapperSizePx / 2f) to (windowY + orbWrapperSizePx / 2f)
+
+    fun isWithinDismissRadius(
+        orbCenterX: Float,
+        orbCenterY: Float,
+        targetCenterX: Float,
+        targetCenterY: Float,
+        density: Float
+    ): Boolean {
+        val r = DISMISS_PROXIMITY_RADIUS_DP * density.coerceAtLeast(0.5f)
+        val dx = orbCenterX - targetCenterX
+        val dy = orbCenterY - targetCenterY
+        return (dx * dx + dy * dy) <= (r * r)
+    }
+
+    fun isInDismissZone(
+        orbCenterX: Float,
+        orbCenterY: Float,
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        density: Float
+    ): Boolean {
+        val (targetCenterX, targetCenterY) = computeDismissTargetCenter(screenWidthPx, screenHeightPx, density)
+        return isWithinDismissRadius(orbCenterX, orbCenterY, targetCenterX, targetCenterY, density)
+    }
+
+    fun isInDismissZoneForWindow(
+        windowX: Int,
+        windowY: Int,
+        orbWrapperSizePx: Int,
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        density: Float
+    ): Boolean {
+        val (orbCenterX, orbCenterY) = computeOrbCenter(windowX, windowY, orbWrapperSizePx)
+        return isInDismissZone(orbCenterX, orbCenterY, screenWidthPx, screenHeightPx, density)
+    }
 }
