@@ -225,13 +225,23 @@ class MainActivity : AppCompatActivity() {
         val openChat = intent.getBooleanExtra(OzayWidgetProvider.EXTRA_OPEN_CHAT, false)
         val triggerVoice = intent.getBooleanExtra(OzayWidgetProvider.EXTRA_TRIGGER_SKYDIVE_VOICE, false)
         val toggleOrb = intent.getBooleanExtra(OzayWidgetProvider.EXTRA_TOGGLE_SKYDIVE_ORB, false)
+        val reqContactsPerm = intent.getBooleanExtra(EXTRA_REQUEST_CONTACTS_PERMISSION, false)
         val hasOpenSection = intent.hasExtra("open_section")
         val openSection = if (hasOpenSection) intent.getStringExtra("open_section") else null
 
         if (openChat) intent.removeExtra(OzayWidgetProvider.EXTRA_OPEN_CHAT)
         if (triggerVoice) intent.removeExtra(OzayWidgetProvider.EXTRA_TRIGGER_SKYDIVE_VOICE)
         if (toggleOrb) intent.removeExtra(OzayWidgetProvider.EXTRA_TOGGLE_SKYDIVE_ORB)
+        if (reqContactsPerm) intent.removeExtra(EXTRA_REQUEST_CONTACTS_PERMISSION)
         if (hasOpenSection) intent.removeExtra("open_section")
+
+        if (reqContactsPerm && !ContactLookupHelper.hasContactsPermission(this)) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.READ_CONTACTS),
+                REQ_CONTACTS_PERMISSION
+            )
+        }
 
         if (!openSection.isNullOrBlank() && skydivePanel.visibility == View.VISIBLE) {
             closeSkydivePanelSmooth()
@@ -426,6 +436,11 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun webSearch(query: String?): String {
             return OzayWebSearch.searchJson(query.orEmpty())
+        }
+
+        @JavascriptInterface
+        fun searchContacts(query: String?): String {
+            return ContactLookupHelper.searchContactsJson(this@MainActivity, query.orEmpty())
         }
     }
 
@@ -951,6 +966,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        const val EXTRA_REQUEST_CONTACTS_PERMISSION = "request_contacts_permission"
+        private const val REQ_CONTACTS_PERMISSION = 102
         private const val OZAY_SYNC_JS =
             "(function(){" +
                 "var keys=['playlists','musicPlat','contacts','notes','todos','homeworks','sched','schedProfile','cfg','timer'];" +

@@ -27,7 +27,6 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.AlarmClock
-import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.provider.Telephony
@@ -1933,47 +1932,72 @@ class OzayAccessibilityService : AccessibilityService() {
     }
 
     // === SAFE TURKISH CONTACTS LOADER (Android Phonebook + Özay Contacts) ===
-    private fun loadDeviceContacts(): List<ContactMatcher.RawContact> {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
-            return emptyList()
-        }
-        val list = ArrayList<ContactMatcher.RawContact>()
-        try {
-            contentResolver.query(
-                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                arrayOf(
-                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                    ContactsContract.CommonDataKinds.Phone.NUMBER
-                ),
-                null, null, null
-            )?.use { c ->
-                val nameIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-                val numIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                if (nameIdx < 0 || numIdx < 0) return emptyList()
-                while (c.moveToNext()) {
-                    val name = c.getString(nameIdx)?.trim().orEmpty()
-                    val num = c.getString(numIdx)?.trim().orEmpty()
-                    if (name.isNotEmpty() && num.isNotEmpty()) {
-                        list.add(ContactMatcher.RawContact(name, num))
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-        return list
+    private sealed interface ContactResolveResult {
+        data class Found(val candidate: ContactMatcher.ContactCandidate) : ContactResolveResult
+        data object Cancelled : ContactResolveResult
+        data object PermissionRequired : ContactResolveResult
+        data object NotFound : ContactResolveResult
     }
 
-    private fun resolveContactCandidate(contactQuery: String): Pair<Boolean, ContactMatcher.ContactCandidate?> {
+    private fun promptContactsPermission() {
+        try {
+            val intent = Intent(this, MainActivity::class.java).apply {
+                putExtra(MainActivity.EXTRA_REQUEST_CONTACTS_PERMISSION, true)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
+            }
+            startActivity(intent)
+        } catch (_: Exception) {}
+    }
+
+    private fun resolveContactCandidate(contactQuery: String): ContactResolveResult {
+        val hasContactsPerm = ContactLookupHelper.hasContactsPermission(this)
+        val devicePhoneContacts = if (hasContactsPerm) ContactLookupHelper.loadAllContacts(this) else emptyList()
+        val ozayRawContacts = OzayContextStore.loadContactsAsRaw(this)
         val mergedContacts = OzayContextParser.mergeContacts(
-            deviceContacts = loadDeviceContacts(),
-            ozayContacts = OzayContextStore.loadContactsAsRaw(this)
+            deviceContacts = ContactLookupHelper.toRawContacts(devicePhoneContacts),
+            ozayContacts = ozayRawContacts
         )
+
         return when (val result = ContactMatcher.matchContacts(contactQuery, mergedContacts)) {
-            is ContactMatcher.ContactMatchResult.ExactSingle -> Pair(false, result.candidate)
+            is ContactMatcher.ContactMatchResult.ExactSingle -> ContactResolveResult.Found(result.candidate)
             is ContactMatcher.ContactMatchResult.Ambiguous -> {
                 val chosen = requestCandidateSelection(contactQuery, result.candidates)
-                if (chosen == null) Pair(true, null) else Pair(false, chosen)
+                if (chosen == null) ContactResolveResult.Cancelled else ContactResolveResult.Found(chosen)
             }
-            ContactMatcher.ContactMatchResult.NotFound -> Pair(false, null)
+            ContactMatcher.ContactMatchResult.NotFound -> {
+                if (contactQuery.trim().length >= 2) {
+                    val allPhoneContacts = mergedContacts.map {
+                        ContactLookupHelper.PhoneContact(it.displayName, it.rawPhone)
+                    }
+                    val partialMatches = ContactLookupHelper.searchContacts(contactQuery, allPhoneContacts)
+                    when {
+                        partialMatches.size == 1 -> {
+                            ContactResolveResult.Found(ContactLookupHelper.toCandidates(partialMatches).first())
+                        }
+                        partialMatches.size > 1 -> {
+                            val chosen = requestCandidateSelection(
+                                contactQuery,
+                                ContactLookupHelper.toCandidates(partialMatches.take(5))
+                            )
+                            if (chosen == null) ContactResolveResult.Cancelled else ContactResolveResult.Found(chosen)
+                        }
+                        !hasContactsPerm -> {
+                            promptContactsPermission()
+                            ContactResolveResult.PermissionRequired
+                        }
+                        else -> ContactResolveResult.NotFound
+                    }
+                } else if (!hasContactsPerm) {
+                    promptContactsPermission()
+                    ContactResolveResult.PermissionRequired
+                } else {
+                    ContactResolveResult.NotFound
+                }
+            }
         }
     }
 
@@ -2227,9 +2251,12 @@ class OzayAccessibilityService : AccessibilityService() {
         val target = contactQuery.trim()
         if (target.isEmpty()) return "⚠ Kişi adı belirtilmedi."
 
-        val (cancelledDuringPick, candidate) = resolveContactCandidate(target)
-        if (cancelledDuringPick) return "CANCELLED"
-        if (candidate == null) return "NOT_FOUND"
+        val candidate = when (val resolved = resolveContactCandidate(target)) {
+            is ContactResolveResult.Found -> resolved.candidate
+            ContactResolveResult.Cancelled -> return "CANCELLED"
+            ContactResolveResult.PermissionRequired -> return "PERMISSION_REQUIRED"
+            ContactResolveResult.NotFound -> return "NOT_FOUND"
+        }
 
         val last4 = ContactMatcher.formatLast4(candidate.rawPhone)
         val prompt = if (message.isNotBlank()) {
@@ -2245,7 +2272,9 @@ class OzayAccessibilityService : AccessibilityService() {
         val waPkg = findInstalledWhatsAppPackage()
             ?: return "⚠ WhatsApp veya WhatsApp Business yüklü değil."
 
-        val url = WhatsAppAutoSendHelper.buildDirectSendUrl(candidate.normalizedPhone, message)
+        val waPhone = ContactLookupHelper.normalizePhoneForWhatsApp(candidate.rawPhone)
+            .ifBlank { candidate.normalizedPhone }
+        val url = WhatsAppAutoSendHelper.buildDirectSendUrl(waPhone, message)
         val uri = Uri.parse(url)
         val opened = tryStartPackageUri(waPkg, uri)
         if (!opened) return "⚠ WhatsApp açılamadı."
@@ -2402,9 +2431,12 @@ class OzayAccessibilityService : AccessibilityService() {
         val target = contactQuery.trim()
         if (target.isEmpty()) return "⚠ Kişi adı belirtilmedi."
 
-        val (cancelledDuringPick, candidate) = resolveContactCandidate(target)
-        if (cancelledDuringPick) return "CANCELLED"
-        if (candidate == null) return "NOT_FOUND"
+        val candidate = when (val resolved = resolveContactCandidate(target)) {
+            is ContactResolveResult.Found -> resolved.candidate
+            ContactResolveResult.Cancelled -> return "CANCELLED"
+            ContactResolveResult.PermissionRequired -> return "PERMISSION_REQUIRED"
+            ContactResolveResult.NotFound -> return "NOT_FOUND"
+        }
 
         val last4 = ContactMatcher.formatLast4(candidate.rawPhone)
         val prompt = "${candidate.displayName} ($last4) aransın mı?"
@@ -2412,9 +2444,10 @@ class OzayAccessibilityService : AccessibilityService() {
             return "CANCELLED"
         }
 
+        val cleanPhone = ContactLookupHelper.cleanForUri(candidate.rawPhone).ifBlank { candidate.rawPhone }
         val hasCall = ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
         val action = if (hasCall) Intent.ACTION_CALL else Intent.ACTION_DIAL
-        val intent = Intent(action, Uri.parse("tel:${Uri.encode(candidate.rawPhone)}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val intent = Intent(action, Uri.parse("tel:${Uri.encode(cleanPhone)}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         startActivity(intent)
         return if (hasCall) "${candidate.displayName} aranıyor." else "${candidate.displayName} arama ekranı açıldı."
     }
@@ -2435,9 +2468,12 @@ class OzayAccessibilityService : AccessibilityService() {
         val target = contactQuery.trim()
         if (target.isEmpty()) return "⚠ Kişi adı belirtilmedi."
 
-        val (cancelledDuringPick, candidate) = resolveContactCandidate(target)
-        if (cancelledDuringPick) return "CANCELLED"
-        if (candidate == null) return "NOT_FOUND"
+        val candidate = when (val resolved = resolveContactCandidate(target)) {
+            is ContactResolveResult.Found -> resolved.candidate
+            ContactResolveResult.Cancelled -> return "CANCELLED"
+            ContactResolveResult.PermissionRequired -> return "PERMISSION_REQUIRED"
+            ContactResolveResult.NotFound -> return "NOT_FOUND"
+        }
 
         val last4 = ContactMatcher.formatLast4(candidate.rawPhone)
         val prompt = if (message.isNotBlank()) {
@@ -2449,7 +2485,8 @@ class OzayAccessibilityService : AccessibilityService() {
             return "CANCELLED"
         }
 
-        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(candidate.rawPhone)}")).apply {
+        val cleanPhone = ContactLookupHelper.cleanForUri(candidate.rawPhone).ifBlank { candidate.rawPhone }
+        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(cleanPhone)}")).apply {
             if (message.isNotBlank()) putExtra("sms_body", message)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -3311,6 +3348,7 @@ class OzayAccessibilityService : AccessibilityService() {
                 val target = act.contact.ifBlank { act.query }.trim()
                 when (val res = executeCallContact(target)) {
                     "CANCELLED" -> setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                    "PERMISSION_REQUIRED" -> setStatus("⚠ Rehber izni gerekli — izin penceresini onayla.", "#F59E0B")
                     "NOT_FOUND" -> setStatus("⚠ '$target' rehberde veya Özay kişilerinde bulunamadı.", "#F59E0B")
                     else -> showActionOutcome(res)
                 }
@@ -3319,6 +3357,7 @@ class OzayAccessibilityService : AccessibilityService() {
                 val target = act.contact.ifBlank { act.query }.trim()
                 when (val res = executeWhatsAppSend(target, act.text)) {
                     "CANCELLED" -> setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                    "PERMISSION_REQUIRED" -> setStatus("⚠ Rehber izni gerekli — izin penceresini onayla.", "#F59E0B")
                     "NOT_FOUND" -> setStatus("⚠ '$target' rehberde veya Özay kişilerinde bulunamadı.", "#F59E0B")
                     else -> showActionOutcome(res)
                 }
@@ -3327,6 +3366,7 @@ class OzayAccessibilityService : AccessibilityService() {
                 val target = act.contact.ifBlank { act.query }.trim()
                 when (val res = executeSmsSend(target, act.text)) {
                     "CANCELLED" -> setStatus("✕ İşlem iptal edildi", "#F59E0B")
+                    "PERMISSION_REQUIRED" -> setStatus("⚠ Rehber izni gerekli — izin penceresini onayla.", "#F59E0B")
                     "NOT_FOUND" -> setStatus("⚠ '$target' rehberde veya Özay kişilerinde bulunamadı.", "#F59E0B")
                     else -> showActionOutcome(res)
                 }
