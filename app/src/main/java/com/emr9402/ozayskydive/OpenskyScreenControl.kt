@@ -31,6 +31,7 @@ sealed interface LocalCommand {
     data class TapNumber(val number: Int) : LocalCommand
     data class HighlightTarget(val query: String) : LocalCommand
     data class OpenApp(val appName: String) : LocalCommand
+    data object PressSend : LocalCommand
 }
 
 object LocalCommandParser {
@@ -45,6 +46,13 @@ object LocalCommandParser {
     private val STOP_COMMANDS = setOf(
         "durdur", "dur", "iptal", "iptal et", "vazgec", "vazgectim",
         "islemi durdur", "islemi iptal et", "dur artik", "kes"
+    )
+
+    private val SEND_COMMANDS = setOf(
+        "gonder", "gonder tusuna bas", "gonder butonuna bas", "gonder tusuna tikla",
+        "gonder butonuna tikla", "gondere bas", "gonder tikla",
+        "mesaji gonder", "yolla", "mesaji yolla", "ilet", "mesaji ilet",
+        "send", "send message", "press send", "tap send"
     )
 
     private val HIDE_NUMBERS_COMMANDS = setOf(
@@ -182,6 +190,9 @@ object LocalCommandParser {
             return LocalCommand.HideNumbers
         }
         if (g in SHOW_NUMBERS_COMMANDS) return LocalCommand.ShowNumbers
+
+        // 2b. Direct Send button press (user explicitly said "gönder" / "yolla")
+        if (g in SEND_COMMANDS) return LocalCommand.PressSend
 
         val tokens = g.split(" ").filter { it.isNotEmpty() }
         if (tokens.size > 6) return null
@@ -337,7 +348,11 @@ data class RawScreenElement(
     val text: String = "",
     val contentDescription: String = "",
     val viewId: String = "",
-    val clickable: Boolean = false
+    val clickable: Boolean = false,
+    val className: String = "",
+    val editable: Boolean = false,
+    val focused: Boolean = false,
+    val enabled: Boolean = true
 )
 
 data class NumberedScreenElement(
@@ -353,18 +368,232 @@ data class HighlightMatch(
     val score: Int
 )
 
+object UniversalSendFinder {
+
+    val SEND_RESOURCE_IDS: List<String> = listOf(
+        "send",
+        "send_button",
+        "send_message_button",
+        "send_message_button_icon",
+        "send_button_container",
+        "row_thread_composer_button_send",
+        "chat_send_button",
+        "btn_send",
+        "send_btn"
+    )
+
+    val SEND_TEXT_MATCHES: Set<String> = setOf(
+        "gonder", "send", "mesaj gonder", "send message", "yolla", "ilet"
+    )
+
+    private val NON_SEND_ID_HINTS = listOf(
+        "voice", "mic", "audio_record", "record", "recorder", "ptt",
+        "cancel", "iptal", "delete", "trash", "remove", "resend",
+        "feedback", "report", "emoji", "sticker", "gif", "attach",
+        "camera", "gallery", "photo", "plus", "add_media", "more"
+    )
+
+    private val NON_SEND_TEXT_HINTS = listOf(
+        "sesli", "mikrofon", "voice", "mic", "record", "kaydet", "kayit",
+        "iptal", "cancel", "sil", "delete", "tekrar gonder", "resend",
+        "emoji", "cikartma", "sticker", "gif", "kamera", "camera",
+        "ekle", "attach", "dosya", "galeri", "gallery"
+    )
+
+    private val ICON_CLASS_HINTS = listOf(
+        "imagebutton", "imageview", "floatingactionbutton", "appcompatimagebutton", "appcompatimageview"
+    )
+
+    fun extractResourceIdTail(viewId: String): String {
+        val clean = viewId.trim().lowercase(java.util.Locale.ROOT)
+        if (clean.isEmpty()) return ""
+        return clean.substringAfter(":id/").substringAfterLast('/')
+    }
+
+    fun isRejectedNonSend(el: RawScreenElement): Boolean {
+        if (WhatsAppAutoSendHelper.isVoiceMicCandidate(el.viewId, el.contentDescription)) return true
+        val idTail = extractResourceIdTail(el.viewId)
+        if (idTail.isNotEmpty() && NON_SEND_ID_HINTS.any { idTail.contains(it) }) return true
+        val descFold = TurkishText.foldTrWords(el.contentDescription)
+        val txtFold = TurkishText.foldTrWords(el.text)
+        if (descFold.isNotEmpty() && NON_SEND_TEXT_HINTS.any { descFold.contains(it) }) return true
+        if (txtFold.isNotEmpty() && NON_SEND_TEXT_HINTS.any { txtFold.contains(it) }) return true
+        return false
+    }
+
+    fun isSendResourceId(viewId: String): Boolean {
+        val idTail = extractResourceIdTail(viewId)
+        if (idTail.isEmpty()) return false
+        if (NON_SEND_ID_HINTS.any { idTail.contains(it) }) return false
+        if (idTail in SEND_RESOURCE_IDS) return true
+        for (known in SEND_RESOURCE_IDS) {
+            if (known != "send" && idTail.contains(known)) return true
+        }
+        val tokens = idTail.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
+        return tokens.contains("send") && !tokens.contains("sender") && !tokens.contains("sending")
+    }
+
+    fun isSendTextOrDesc(raw: String): Boolean {
+        val folded = TurkishText.foldTrWords(raw)
+        return folded in SEND_TEXT_MATCHES
+    }
+
+    fun isIconButtonClass(className: String): Boolean {
+        val cls = className.trim().lowercase(java.util.Locale.ROOT)
+        return ICON_CLASS_HINTS.any { cls.contains(it) }
+    }
+
+    fun isComposerEditText(el: RawScreenElement): Boolean {
+        if (el.editable) return true
+        val cls = el.className.trim().lowercase(java.util.Locale.ROOT)
+        return cls.contains("edittext") || cls.contains("autocompletetextview")
+    }
+
+    private fun isCandidateShapeValid(el: RawScreenElement, screenW: Int, screenH: Int): Boolean {
+        if (!el.enabled || el.editable) return false
+        val clipped = OpenskyScreenUtils.clipBounds(el.bounds, screenW, screenH) ?: return false
+        if (clipped.width <= 4 || clipped.height <= 4) return false
+        val screenArea = (screenW.toLong() * screenH.toLong()).coerceAtLeast(1L)
+        return clipped.area.toDouble() / screenArea <= 0.85
+    }
+
+    fun findBestSendElementIndex(
+        elements: List<RawScreenElement>,
+        screenWidth: Int,
+        screenHeight: Int,
+        preferredEntryBounds: UiBounds? = null
+    ): Int {
+        if (elements.isEmpty() || screenWidth <= 0 || screenHeight <= 0) return -1
+
+        // Priority 1: Resource ID match (exact known ID beats partial token match; clickable & compact preferred)
+        var bestIdIdx = -1
+        var bestIdScore = Int.MIN_VALUE
+        for (i in elements.indices) {
+            val el = elements[i]
+            if (!isCandidateShapeValid(el, screenWidth, screenHeight)) continue
+            if (isRejectedNonSend(el)) continue
+            if (!isSendResourceId(el.viewId)) continue
+
+            val tail = extractResourceIdTail(el.viewId)
+            var score = when {
+                tail == "send" || tail == "send_message_button_icon" || tail == "send_button" -> 100
+                tail in SEND_RESOURCE_IDS -> 96
+                else -> 88
+            }
+            if (el.clickable) score += 6
+            if (isIconButtonClass(el.className)) score += 3
+            if (el.bounds.centerY >= screenHeight / 2) score += 2
+            val prev = if (bestIdIdx >= 0) elements[bestIdIdx] else null
+            if (prev == null || score > bestIdScore || (score == bestIdScore && el.bounds.area < prev.bounds.area)) {
+                bestIdIdx = i
+                bestIdScore = score
+            }
+        }
+        if (bestIdIdx >= 0) return bestIdIdx
+
+        // Priority 2: Text or contentDescription match (case-insensitive / Turkish-folded)
+        var bestTextIdx = -1
+        var bestTextScore = Int.MIN_VALUE
+        for (i in elements.indices) {
+            val el = elements[i]
+            if (!isCandidateShapeValid(el, screenWidth, screenHeight)) continue
+            if (isRejectedNonSend(el)) continue
+            val descMatch = isSendTextOrDesc(el.contentDescription)
+            val textMatch = isSendTextOrDesc(el.text)
+            if (!descMatch && !textMatch) continue
+
+            var score = if (descMatch) 84 else 80
+            if (el.clickable) score += 6
+            if (isIconButtonClass(el.className)) score += 3
+            if (el.bounds.centerY >= screenHeight / 2) score += 4
+            if (el.bounds.centerX >= screenWidth / 2) score += 2
+            val prev = if (bestTextIdx >= 0) elements[bestTextIdx] else null
+            if (prev == null || score > bestTextScore || (score == bestTextScore && el.bounds.area < prev.bounds.area)) {
+                bestTextIdx = i
+                bestTextScore = score
+            }
+        }
+        if (bestTextIdx >= 0) return bestTextIdx
+
+        // Priority 3: Position fallback for unlabeled Send icons immediately right of visible/focused EditText
+        val entryBounds = preferredEntryBounds ?: run {
+            var bestEntry: RawScreenElement? = null
+            var bestEntryScore = Int.MIN_VALUE
+            for (el in elements) {
+                if (!el.enabled || !isComposerEditText(el)) continue
+                val clipped = OpenskyScreenUtils.clipBounds(el.bounds, screenWidth, screenHeight) ?: continue
+                if (clipped.width < 60 || clipped.height < 24) continue
+                // Skip full-screen editors that leave no room on the right for a send button
+                if (clipped.width > (screenWidth * 0.96).toInt()) continue
+                var score = 0
+                if (el.focused) score += 40
+                if (clipped.centerY >= screenHeight / 3) score += 20
+                score += ((clipped.centerY.toFloat() / screenHeight.coerceAtLeast(1)) * 20f).roundToInt()
+                if (bestEntry == null || score > bestEntryScore) {
+                    bestEntry = el.copy(bounds = clipped)
+                    bestEntryScore = score
+                }
+            }
+            bestEntry?.bounds
+        } ?: return -1
+
+        var bestPosIdx = -1
+        var bestPosScore = Int.MIN_VALUE
+        val minRightEdge = (screenWidth * 0.72f).toInt()
+        val maxBtnW = (screenWidth / 3).coerceAtLeast(80)
+        val maxBtnH = (screenHeight / 5).coerceAtLeast(80)
+        val maxRowDelta = max(entryBounds.height, 96)
+
+        for (i in elements.indices) {
+            val el = elements[i]
+            if (!el.clickable || !isCandidateShapeValid(el, screenWidth, screenHeight)) continue
+            if (isRejectedNonSend(el)) continue
+            val b = el.bounds
+            if (b.width !in 20..maxBtnW || b.height !in 20..maxBtnH) continue
+            // Must sit in the same vertical row as the composer box
+            val dy = abs(b.centerY - entryBounds.centerY)
+            if (dy > maxRowDelta) continue
+            // Must sit immediately to the right of the composer box and near the right edge
+            val toRightOfEntry = b.left >= entryBounds.centerX && b.centerX >= entryBounds.right - 24
+            if (!toRightOfEntry || b.right < minRightEdge) continue
+
+            // Ignore buttons carrying clearly unrelated visible text (unlabeled icons or short symbols only)
+            val cleanTxt = TurkishText.foldTrWords(el.text)
+            if (cleanTxt.length > 2 && cleanTxt !in SEND_TEXT_MATCHES) continue
+
+            var score = 60
+            if (isIconButtonClass(el.className)) score += 10
+            val distFromRightEdge = (screenWidth - b.right).coerceAtLeast(0)
+            score -= (distFromRightEdge / 16)
+            score -= (dy / 10)
+            val prev = if (bestPosIdx >= 0) elements[bestPosIdx] else null
+            if (prev == null || score > bestPosScore || (score == bestPosScore && b.area < prev.bounds.area)) {
+                bestPosIdx = i
+                bestPosScore = score
+            }
+        }
+        return bestPosIdx
+    }
+}
+
 object OpenskyScreenUtils {
 
     const val MAX_NUMBERED_ELEMENTS = 45
     const val HIGHLIGHT_DURATION_MS = 3000L
 
-    private const val MIN_CLICKABLE_PX = 16
+    private const val MIN_CLICKABLE_PX = 14
     private const val MIN_HIGHLIGHT_PX = 12
     private const val MAX_CONTAINER_RATIO = 0.85
     private const val DEDUP_CENTER_DIST_PX = 18
     private const val DEDUP_IOU_THRESHOLD = 0.72
     private const val ROW_BUCKET_PX = 28
     private const val MIN_HIGHLIGHT_SCORE = 50
+
+    private val ICON_ID_HINTS = listOf(
+        "send", "icon", "btn", "button", "search", "menu", "more", "back",
+        "close", "share", "attach", "camera", "mic", "voice", "like", "comment",
+        "settings", "profile", "add", "plus", "fab"
+    )
 
     private val FILLER_TOKENS = setOf(
         "butonunu", "butonu", "buton", "butona", "butonun",
@@ -412,6 +641,11 @@ object OpenskyScreenUtils {
         putAll(mutable)
     }
 
+    fun isSendQuery(rawQuery: String): Boolean {
+        val clean = cleanHighlightQuery(rawQuery)
+        return clean in UniversalSendFinder.SEND_TEXT_MATCHES
+    }
+
     fun clipBounds(bounds: UiBounds, screenWidth: Int, screenHeight: Int): UiBounds? {
         if (screenWidth <= 0 || screenHeight <= 0) return null
         val left = bounds.left.coerceIn(0, screenWidth)
@@ -433,13 +667,21 @@ object OpenskyScreenUtils {
         return if (union <= 0L) 0.0 else inter.toDouble() / union.toDouble()
     }
 
+    private fun isLikelyIconElement(el: RawScreenElement): Boolean {
+        if (UniversalSendFinder.isIconButtonClass(el.className)) return true
+        val idTail = UniversalSendFinder.extractResourceIdTail(el.viewId)
+        return idTail.isNotEmpty() && ICON_ID_HINTS.any { idTail.contains(it) }
+    }
+
     private fun elementLabel(el: RawScreenElement): String {
         val t = el.text.trim()
         if (t.isNotEmpty()) return t.take(40)
         val d = el.contentDescription.trim()
         if (d.isNotEmpty()) return d.take(40)
+        if (UniversalSendFinder.isSendResourceId(el.viewId)) return "Gönder"
         val id = el.viewId.substringAfterLast('/').trim()
-        return id.replace('_', ' ').take(40)
+        if (id.isNotEmpty()) return id.replace('_', ' ').take(40)
+        return if (UniversalSendFinder.isIconButtonClass(el.className)) "İkon" else ""
     }
 
     fun filterAndNumberClickableElements(
@@ -455,7 +697,12 @@ object OpenskyScreenUtils {
 
         val valid = ArrayList<RawScreenElement>()
         for (raw in candidates) {
-            if (!raw.clickable) continue
+            val isIconTarget = isLikelyIconElement(raw) &&
+                (raw.contentDescription.isNotBlank() ||
+                    UniversalSendFinder.isSendResourceId(raw.viewId) ||
+                    raw.className.contains("ImageButton", ignoreCase = true))
+            if (!raw.clickable && !isIconTarget) continue
+            if (!raw.enabled) continue
             val clipped = clipBounds(raw.bounds, screenWidth, screenHeight) ?: continue
             if (clipped.width < MIN_CLICKABLE_PX || clipped.height < MIN_CLICKABLE_PX) continue
             valid.add(raw.copy(bounds = clipped))
@@ -466,9 +713,14 @@ object OpenskyScreenUtils {
         val nonHuge = valid.filter { it.bounds.area.toDouble() / screenArea <= MAX_CONTAINER_RATIO }
         val pool = if (nonHuge.isNotEmpty()) nonHuge else valid
 
-        // Deduplicate overlapping / identical-center nodes (keep smaller, labeled item)
+        // Deduplicate overlapping / identical-center nodes (keep labeled, send/icon, smaller item)
         val prioritized = pool.sortedWith(
-            compareBy<RawScreenElement> { if (elementLabel(it).isNotEmpty()) 0 else 1 }
+            compareBy<RawScreenElement> {
+                val hasExplicit = it.text.isNotBlank() || it.contentDescription.isNotBlank()
+                if (hasExplicit || UniversalSendFinder.isSendResourceId(it.viewId)) 0
+                else if (elementLabel(it).isNotEmpty()) 1
+                else 2
+            }.thenBy { if (UniversalSendFinder.isIconButtonClass(it.className)) 0 else 1 }
                 .thenBy { it.bounds.area }
         )
         val deduped = ArrayList<RawScreenElement>()

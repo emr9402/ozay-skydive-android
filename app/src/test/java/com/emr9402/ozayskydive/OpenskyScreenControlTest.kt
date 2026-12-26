@@ -227,5 +227,150 @@ class OpenskyScreenControlTest {
         val onDrawBody = ctrl.substringAfter("override fun onDraw(canvas: Canvas)")
         assertFalse("onDraw must not allocate Paint", onDrawBody.contains("Paint("))
         assertFalse("onDraw must not allocate RectF", onDrawBody.contains("RectF("))
+
+        // Universal findSendButton wiring & zero-confirmation instant send invariants
+        assertTrue(svc.contains("private fun findSendButton("))
+        val waInspect = svc.substring(svc.indexOf("private fun inspectWhatsAppChat("), svc.indexOf("private fun performClickOnNodeOrAncestor("))
+        assertTrue("inspectWhatsAppChat must reuse findSendButton", waInspect.contains("findSendButton("))
+        val highlightBlock = svc.substring(svc.indexOf("private fun executeHighlightElement("), svc.indexOf("private fun tryInstantLocalCommand("))
+        assertTrue("executeHighlightElement must use isSendQuery and findSendButton", highlightBlock.contains("OpenskyScreenUtils.isSendQuery(") && highlightBlock.contains("findSendButton("))
+        assertTrue("tryInstantLocalCommand PressSend must use findSendButton and clickNodeOrGesture", localBlock.contains("LocalCommand.PressSend") && localBlock.contains("findSendButton(") && localBlock.contains("clickNodeOrGesture("))
+    }
+
+    @Test
+    fun parsesDirectSendCommandsAndKeepsCompoundMessagesForAi() {
+        val sendPhrases = listOf(
+            "gönder",
+            "GÖNDER",
+            "gönder tuşuna bas",
+            "gönder butonuna bas",
+            "mesajı gönder",
+            "yolla",
+            "ilet",
+            "send",
+            "send message"
+        )
+        for (phrase in sendPhrases) {
+            assertEquals("Expected PressSend for '$phrase'", LocalCommand.PressSend, LocalCommandParser.parse(phrase))
+        }
+
+        // Highlight send button must NOT press send
+        val showSend = LocalCommandParser.parse("gönder tuşunu göster")
+        assertTrue(showSend is LocalCommand.HighlightTarget)
+        assertTrue(OpenskyScreenUtils.isSendQuery((showSend as LocalCommand.HighlightTarget).query))
+
+        // Full message / multi-step sentences must still route to Gemini
+        val aiOnly = listOf(
+            "anneme mesaj gönder",
+            "anneme mesaj yolla ve ara",
+            "babama selam gönder",
+            "WhatsApp aç ve mesajı gönder"
+        )
+        for (phrase in aiOnly) {
+            assertNull("Expected Gemini routing for '$phrase'", LocalCommandParser.parse(phrase))
+        }
+    }
+
+    @Test
+    fun universalSendFinderMatchesAllKnownIdsAndRejectsNonSendButtons() {
+        val w = 1080
+        val h = 2400
+        val ids = listOf(
+            "com.whatsapp:id/send",
+            "com.whatsapp.w4b:id/send",
+            "org.telegram.messenger:id/send_button",
+            "com.google.android.apps.messaging:id/send_message_button",
+            "com.google.android.apps.messaging:id/send_message_button_icon",
+            "com.app:id/send_button_container",
+            "com.instagram.android:id/row_thread_composer_button_send",
+            "com.app:id/chat_send_button",
+            "com.app:id/btn_send",
+            "com.app:id/send_btn"
+        )
+        for (id in ids) {
+            val list = listOf(
+                RawScreenElement(UiBounds(920, 2100, 1050, 2230), viewId = "com.app:id/voice_record_btn", contentDescription = "Sesli mesaj", clickable = true, className = "android.widget.ImageButton"),
+                RawScreenElement(UiBounds(920, 2100, 1050, 2230), viewId = id, clickable = true, className = "android.widget.ImageButton")
+            )
+            assertEquals("Failed to match resource ID $id", 1, UniversalSendFinder.findBestSendElementIndex(list, w, h))
+        }
+
+        val rejectedIds = listOf(
+            "com.whatsapp:id/voice_note_btn",
+            "com.app:id/mic_send_button",
+            "com.app:id/cancel_send",
+            "com.app:id/resend_button",
+            "com.app:id/sender_name",
+            "com.app:id/sending_spinner"
+        )
+        for (id in rejectedIds) {
+            assertFalse("Should reject non-send ID $id", UniversalSendFinder.isSendResourceId(id))
+        }
+    }
+
+    @Test
+    fun universalSendFinderHandlesTurkishTextPriorityAndPositionFallback() {
+        val w = 1080
+        val h = 2400
+
+        // Priority 1 (resource ID) beats Priority 2 (text/desc)
+        val idVsText = listOf(
+            RawScreenElement(UiBounds(100, 200, 320, 300), text = "Gönder", clickable = true, className = "android.widget.Button"),
+            RawScreenElement(UiBounds(930, 2120, 1050, 2240), viewId = "com.app:id/send_button", clickable = true, className = "android.widget.ImageButton")
+        )
+        assertEquals(1, UniversalSendFinder.findBestSendElementIndex(idVsText, w, h))
+
+        // Priority 2: Turkish/English text & contentDescription (case/diacritic insensitive)
+        for (label in listOf("GÖNDER", "Send", "Mesaj gönder", "Send message", "yolla", "İLET")) {
+            val els = listOf(
+                RawScreenElement(UiBounds(40, 2120, 160, 2240), contentDescription = "Ek ekle", clickable = true, className = "android.widget.ImageButton"),
+                RawScreenElement(UiBounds(920, 2120, 1040, 2240), contentDescription = label, clickable = true, className = "android.widget.ImageButton")
+            )
+            assertEquals("Failed text/desc match for '$label'", 1, UniversalSendFinder.findBestSendElementIndex(els, w, h))
+        }
+
+        // Priority 2 rejects "tekrar gönder" and "sesli mesaj"
+        val nonSendLabels = listOf(
+            RawScreenElement(UiBounds(500, 1000, 800, 1100), text = "Tekrar gönder", clickable = true),
+            RawScreenElement(UiBounds(920, 2120, 1040, 2240), contentDescription = "Sesli mesaj kaydet", clickable = true)
+        )
+        assertEquals(-1, UniversalSendFinder.findBestSendElementIndex(nonSendLabels, w, h))
+
+        // Priority 3: Unlabeled ImageButton immediately right of focused EditText near right edge
+        val unlabeledRow = listOf(
+            RawScreenElement(UiBounds(20, 2080, 140, 2200), clickable = true, className = "android.widget.ImageButton"), // left attach icon
+            RawScreenElement(UiBounds(900, 120, 1040, 240), clickable = true, className = "android.widget.ImageButton"), // top-right menu icon
+            RawScreenElement(UiBounds(160, 2090, 900, 2190), editable = true, focused = true, className = "android.widget.EditText"), // composer box
+            RawScreenElement(UiBounds(920, 2080, 1048, 2208), clickable = true, className = "android.widget.ImageButton") // unlabeled send icon
+        )
+        assertEquals(3, UniversalSendFinder.findBestSendElementIndex(unlabeledRow, w, h))
+
+        // Priority 3 rejects unrelated long-text button next to composer
+        val unrelatedTextRow = listOf(
+            RawScreenElement(UiBounds(160, 2090, 860, 2190), editable = true, focused = true, className = "android.widget.EditText"),
+            RawScreenElement(UiBounds(880, 2080, 1050, 2208), text = "Kapat", clickable = true, className = "android.widget.Button")
+        )
+        assertEquals(-1, UniversalSendFinder.findBestSendElementIndex(unrelatedTextRow, w, h))
+    }
+
+    @Test
+    fun numberingIncludesIconImageButtonsWithContentDescOrSendIdEvenWithoutText() {
+        val w = 1080
+        val h = 2400
+        val candidates = listOf(
+            // Non-clickable ImageButton wrapped by clickable container -> ImageButton with desc/send ID should win
+            RawScreenElement(UiBounds(920, 2100, 1048, 2228), clickable = true, className = "android.widget.FrameLayout"),
+            RawScreenElement(UiBounds(924, 2104, 1044, 2224), viewId = "com.app:id/send_btn", clickable = false, className = "android.widget.ImageButton"),
+            // Icon ImageView with contentDescription (clickable on parent)
+            RawScreenElement(UiBounds(780, 2100, 890, 2210), contentDescription = "Emoji ekle", clickable = false, className = "android.widget.ImageView"),
+            // Unlabeled ImageButton without viewId or contentDescription
+            RawScreenElement(UiBounds(40, 2100, 150, 2210), clickable = true, className = "android.widget.ImageButton")
+        )
+
+        val numbered = OpenskyScreenUtils.filterAndNumberClickableElements(candidates, w, h)
+        assertEquals(3, numbered.size)
+        assertEquals("İkon", numbered[0].label)
+        assertEquals("Emoji ekle", numbered[1].label)
+        assertEquals("Gönder", numbered[2].label)
     }
 }
